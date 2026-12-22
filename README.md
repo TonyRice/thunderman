@@ -1,0 +1,262 @@
+# Thunderman
+
+Thunderman is a native GNOME desktop utility for managing **Thunderbolt / USB4
+devices** on Linux. It safely ejects external NVMe storage, disconnects eGPUs,
+manages Thunderbolt authorization, and provides a top-bar indicator with quick
+device actions.
+
+Built with **Rust, Relm4, GTK4, and libadwaita**, Thunderman follows your GNOME
+theme, dark mode, fonts, and accessibility settings without a webview or
+external daemon.
+
+## Features
+
+- **Safe NVMe ejection** — unmount filesystems, disable swap on the target
+  device, close dm-crypt/LVM holders, check open handles, flush caches, and
+  remove the PCIe device.
+- **Safe eGPU disconnect** — checks display outputs and GPU users, then removes
+  the GPU and its HDMI audio function from the PCI bus so the enclosure can be
+  unplugged safely.
+- **Thunderbolt management** — inspect domains, root ports, security level,
+  IOMMU protection, connected/stored devices, authorize/deauthorize (when
+  supported by the controller), and forget stored devices.
+- **Top-bar indicator** — shows `TB on` / `TB !` / `TB off`, connected devices,
+  and submenus for safely ejecting NVMe drives or disconnecting GPUs without
+  opening the window.
+- **Built-in diagnostics** — command log with exit statuses, stdout/stderr and
+  copy/clear actions.
+- **Settings** — enable login startup (systemd user service, on by default),
+  and optionally show internal devices on the Devices page.
+- **GNOME integration** — hides to the top bar on minimize/close and starts
+  hidden at login when login startup is enabled.
+
+Internal NVMe drives, integrated GPUs, and other built-in PCI devices are hidden
+from the main Devices page by default so only removable Thunderbolt hardware is
+shown.
+
+## How it works
+
+### Safe NVMe eject
+
+For a selected Thunderbolt-attached NVMe controller, the privileged helper runs:
+
+1. Re-validates that the PCI device is behind a Thunderbolt PCIe root port.
+2. Finds all namespaces, partitions, and recursive device-mapper holders.
+3. Disables swap on the target block devices or target swap files.
+4. Unmounts target mountpoints deepest-first with normal `umount` (no lazy or
+   forced unmounts).
+5. Tears down `dm-*` holders leaf-first (`cryptsetup close` for `CRYPT-`
+   mappings, otherwise `dmsetup remove`).
+6. Checks for open block-device handles with `fuser`.
+7. Runs `sync` and `blockdev --flushbufs /dev/<namespace>`.
+8. Writes `1` to `/sys/bus/pci/devices/<bdf>/remove`.
+
+Any busy filesystem, open handle, active swap, non-Thunderbolt target, or
+unsupported holder aborts the operation before the PCI remove.
+
+### Safe GPU disconnect
+
+For a Thunderbolt-attached display controller, the helper:
+
+1. Re-validates the PCI path against Thunderbolt root ports.
+2. Refuses if any display connector reports `connected`.
+3. Refuses if a process has the GPU's `renderD*` node or `/dev/kfd` open, or a
+   non-compositor/non-root process holds a GPU `card*` node.
+4. Refuses unexpected non-display/non-audio functions at the same PCI slot.
+5. Removes sibling audio functions first, then the GPU, via
+   `/sys/bus/pci/devices/<bdf>/remove`.
+6. Verifies the primary PCI device disappeared.
+
+The Thunderbolt controller remains authorized (needed on controllers where
+`deauthorization=0`), and the enclosure can be unplugged after the helper
+reports success.
+
+### Top-bar indicator
+
+The indicator uses StatusNotifierItem/AppIndicator via `ksni` and is displayed
+by Ubuntu's AppIndicators GNOME Shell extension (`ubuntu-appindicators`). The
+label reads `TB on`, `TB !` (unauthorized device attached), or `TB off`.
+
+The indicator menu includes:
+
+- Status line and connected device names.
+- **Eject NVMe** submenu with **Safely eject \<device\>** entries.
+- **Disconnect GPU** submenu with **Safely disconnect \<device\>** entries.
+- **Show Thunderman**, **Hide to top bar**, **Refresh**, and **Quit Thunderman**.
+
+Selecting an eject/disconnect entry opens the confirmation dialog in the app
+and then runs the same privileged helper as the Devices page.
+
+### Login startup
+
+On first launch, Thunderman enables login startup by default using a per-user
+systemd service:
+
+- Unit file: `~/.config/systemd/user/thunderman.service`
+- Started with `--hidden`, so it appears only in the top bar at login.
+- Managed with the Settings switch or directly:
+
+```bash
+systemctl --user status thunderman.service
+systemctl --user enable thunderman.service
+systemctl --user disable thunderman.service
+```
+
+Disabling from the Settings switch or with `systemctl --user disable` is
+persisted and is not undone on later launches. The unit file remains installed
+so you can re-enable it at any time.
+
+If systemd is unavailable, Thunderman falls back to XDG autostart at
+`~/.config/autostart/thunderman.desktop`.
+
+## Requirements
+
+Thunderman targets modern GNOME systems (tested on Ubuntu 26.04 with GNOME 50,
+GTK 4.22, and libadwaita 1.9).
+
+Build dependencies (Ubuntu/Debian):
+
+```bash
+sudo apt update
+sudo apt install build-essential pkg-config \
+  libgtk-4-dev libadwaita-1-dev libglib2.0-dev \
+  libwayland-dev libxkbcommon-dev
+```
+
+Runtime tools:
+
+```bash
+sudo apt install bolt util-linux pciutils psmisc cryptsetup lvm2
+```
+
+Runtime packages provide `boltctl`, `fuser`, `umount`, `swapoff`, `sync`,
+`blockdev`, `cryptsetup`, and `dmsetup`. The Ubuntu AppIndicators extension
+(`ubuntu-appindicators@ubuntu.com`) should be enabled for the top-bar indicator.
+
+## Build
+
+```bash
+git clone <your-fork-or-repo-url> thunderman
+cd thunderman
+cargo build --release
+```
+
+The binary is `target/release/thunderman`.
+
+Run tests:
+
+```bash
+cargo test
+```
+
+## Install
+
+### User-local install (recommended)
+
+```bash
+install -Dm755 target/release/thunderman ~/.local/bin/thunderman
+mkdir -p ~/.local/share/applications
+sed "s|^Exec=.*|Exec=$HOME/.local/bin/thunderman|" \
+  dist/thunderman.desktop > ~/.local/share/applications/thunderman.desktop
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+```
+
+Launch **Thunderman** from the GNOME application grid. On first launch it will
+enable the systemd user login service automatically.
+
+### System-wide install
+
+```bash
+sudo install -Dm755 target/release/thunderman /usr/local/bin/thunderman
+install -Dm644 dist/thunderman.desktop ~/.local/share/applications/thunderman.desktop
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+```
+
+## Usage
+
+- Open **Devices** to inspect attached Thunderbolt NVMe storage, GPUs, and
+  Thunderbolt/USB4 peripherals.
+- Click **Safely eject** on an NVMe card or **Safely disconnect GPU** on a GPU
+  card, confirm the listed actions, and follow the result message.
+- Use the top-bar indicator for quick access from anywhere on the desktop.
+- Use **Settings** to toggle login startup or reveal internal devices.
+- Use **Logs & Diagnostics** to inspect commands run by the privileged helper.
+
+## Files and interfaces
+
+Read-only sources:
+
+- `/sys/bus/thunderbolt/devices`
+- `/sys/bus/pci/devices`
+- `/sys/class/block`, `/sys/class/nvme`, `/sys/dev/block`
+- `/proc/self/mountinfo`, `/proc/swaps`
+- `/run/udev/data`
+- `boltctl list`
+
+Writes made through the privileged `pkexec` helper:
+
+- `/sys/bus/pci/devices/<bdf>/remove`
+- `/sys/bus/thunderbolt/devices/<name>/authorized`
+- `boltctl forget <uuid>`
+
+User files:
+
+- Settings: `~/.config/thunderman/settings.json`
+- Login startup unit: `~/.config/systemd/user/thunderman.service`
+- XDG fallback: `~/.config/autostart/thunderman.desktop`
+- Launcher: `~/.local/share/applications/thunderman.desktop`
+
+## Security model
+
+- The GUI runs as your user; read-only polling never prompts for a password.
+- Mutating operations prompt once through `pkexec` and run the same binary in
+  `--helper` mode with a JSON request over stdin.
+- The helper re-discovers block devices, mountpoints, holders, and process
+  users from the kernel instead of trusting UI state.
+- Safe eject/disconnect refuses internal or non-Thunderbolt PCI devices and
+  aborts before removal if filesystems, swap, holders, open handles, display
+  outputs, or GPU render users are still active.
+
+## Troubleshooting
+
+- **Internal NVMe/GPU not listed**: intended. Enable **Settings → Show internal
+  devices** to reveal internal hardware; safe eject/disconnect remains disabled
+  for it.
+- **Top-bar indicator missing**: verify the AppIndicators extension is enabled:
+  `gnome-extensions list --enabled | grep appindicator`.
+- **App still running after closing the window**: intended; closing hides it to
+  the top bar. Use **Quit Thunderman** in the indicator menu to exit.
+- **Deauthorize disabled**: the host controller reports `deauthorization=0`.
+  Use **Safely disconnect GPU** or **Safely eject** and unplug afterwards.
+- **GPU disconnect disabled (Display attached)**: move/unplug the display cable
+  from the eGPU first.
+- **GPU still in use**: close games, browsers, or compute/render apps using the
+  GPU's `renderD*`/`card*` node or `/dev/kfd`.
+- **Eject fails (unmount/in use)**: close programs using the filesystem or
+  block device and retry. Lazy/forced unmount is intentionally not used.
+- **pkexec cancelled**: the operation aborts and the reason is shown in the
+  status line; read-only polling continues.
+- **Thunderbolt device not reappearing after suspend/resume**: reset the
+  Thunderbolt controller with a reboot if the kernel reports a runtime-PM error
+  for the NHI device.
+
+## Development
+
+Project layout:
+
+```text
+src/app.rs         Relm4/GTK4/libadwaita UI and worker coordination
+src/sysfs.rs       Thunderbolt, PCIe, NVMe, block, DRM, and mount discovery
+src/privileged.rs  pkexec helper protocol and safe eject/disconnect logic
+src/tray.rs        StatusNotifierItem top-bar indicator and menu
+src/settings.rs    User settings persistence
+src/startup.rs     systemd user unit / XDG autostart management
+src/exec.rs        Command execution, timeouts, and logging
+```
+
+CI runs `cargo test --locked` and `cargo build --release --locked`; see
+`.github/workflows/ci.yml`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Thunderman
+Comment=Manage Thunderbolt devices and safely eject external NVMe drives
+Exec=thunderman
+Icon=drive-harddisk
+Terminal=false
+Categories=Utility;
+Keywords=thunderbolt;usb4;nvme;eject;unmount;storage;pcie;
+StartupNotify=true
+StartupWMClass=thunderman
