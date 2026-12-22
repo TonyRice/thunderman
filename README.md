@@ -254,9 +254,6 @@ src/startup.rs     systemd user unit / XDG autostart management
 src/exec.rs        Command execution, timeouts, and logging
 ```
 
-CI runs `cargo test --locked` and `cargo build --release --locked`; see
-`.github/workflows/ci.yml`.
-
 ## License
 
 MIT — see [LICENSE](LICENSE).
