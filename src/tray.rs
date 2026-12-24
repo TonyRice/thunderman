@@ -85,7 +85,7 @@ impl TrayStatus {
         gpu_devices.sort_by(|left, right| left.label.cmp(&right.label));
 
         let nvme_count = nvme_devices.len();
-        let state = if !connected_names.is_empty() || nvme_count > 0 {
+        let state = if !connected_names.is_empty() || nvme_count > 0 || !gpu_devices.is_empty() {
             ConnectionState::Connected
         } else if !unauthorized_names.is_empty() {
             ConnectionState::Unauthorized
@@ -123,6 +123,12 @@ impl TrayStatus {
                         self.nvme_count
                     ));
                 }
+                if !self.gpu_devices.is_empty() {
+                    parts.push(format!(
+                        "{} Thunderbolt GPU(s)",
+                        self.gpu_devices.len()
+                    ));
+                }
                 format!("Connected: {}", parts.join(" · "))
             }
             ConnectionState::Unauthorized => format!(
@@ -136,11 +142,17 @@ impl TrayStatus {
     pub fn menu_label(&self) -> String {
         match self.state {
             ConnectionState::Connected => {
+                let mut parts = Vec::new();
                 if !self.connected_names.is_empty() {
-                    format!("Connected: {}", self.connected_names.join(", "))
-                } else {
-                    format!("Connected: {} Thunderbolt NVMe", self.nvme_count)
+                    parts.push(self.connected_names.join(", "));
                 }
+                if self.nvme_count > 0 {
+                    parts.push(format!("{} Thunderbolt NVMe", self.nvme_count));
+                }
+                if !self.gpu_devices.is_empty() {
+                    parts.push(format!("{} Thunderbolt GPU", self.gpu_devices.len()));
+                }
+                format!("Connected: {}", parts.join(" · "))
             }
             ConnectionState::Unauthorized => "Connected: authorization needed".to_owned(),
             ConnectionState::Disconnected => "Disconnected (NO Thunderbolt)".to_owned(),
@@ -407,6 +419,25 @@ mod tests {
         assert_eq!(status.state, ConnectionState::Connected);
         assert_eq!(status.label(), "TB on");
         assert_eq!(status.nvme_devices.len(), 1);
+    }
+
+    #[test]
+    fn tb_attached_gpu_counts_as_connected_without_bolt_entry() {
+        use crate::sysfs::PcieDisplayDevice;
+        let snapshot = Snapshot {
+            pcie_displays: vec![PcieDisplayDevice {
+                pci_bdf: "0000:22:00.0".to_owned(),
+                model: "External GPU".to_owned(),
+                tb_attached: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let status = TrayStatus::from_snapshot(&snapshot);
+        assert_eq!(status.state, ConnectionState::Connected);
+        assert_eq!(status.label(), "TB on");
+        assert!(status.description().contains("Thunderbolt GPU"));
+        assert_eq!(status.menu_label(), "Connected: 1 Thunderbolt GPU");
     }
 
     #[test]
