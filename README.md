@@ -20,9 +20,9 @@ external daemon.
 - **Thunderbolt management** — inspect domains, root ports, security level,
   IOMMU protection, connected/stored devices, authorize/deauthorize (when
   supported by the controller), and forget stored devices.
-- **Top-bar indicator** — shows `TB on` / `TB !` / `TB off`, connected devices,
-  and submenus for safely ejecting NVMe drives or disconnecting GPUs without
-  opening the window.
+- **Top-bar indicator** — icon-only status (connected, unauthorized, or
+  disconnected) with submenus for safely ejecting NVMe drives or disconnecting
+  GPUs without opening the window.
 - **Built-in diagnostics** — command log with exit statuses, stdout/stderr and
   copy/clear actions.
 - **Settings** — enable login startup (systemd user service, on by default),
@@ -74,8 +74,16 @@ reports success.
 ### Top-bar indicator
 
 The indicator uses StatusNotifierItem/AppIndicator via `ksni` and is displayed
-by Ubuntu's AppIndicators GNOME Shell extension (`ubuntu-appindicators`). The
-label reads `TB on`, `TB !` (unauthorized device attached), or `TB off`.
+by Ubuntu's AppIndicators GNOME Shell extension (`ubuntu-appindicators`). It
+uses only a single icon slot with no text label:
+
+- `thunderbolt-symbolic` — a Thunderbolt device, NVMe, or GPU is connected.
+- `dialog-warning-symbolic` — a Thunderbolt device is attached but not
+  authorized.
+- `thunderbolt-acquiring-symbolic` — no Thunderbolt device connected.
+
+Hovering shows a tooltip with connected device names and NVMe/GPU counts; the
+same status text appears as the first line of the menu.
 
 The indicator menu includes:
 

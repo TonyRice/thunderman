@@ -102,11 +102,11 @@ impl TrayStatus {
         }
     }
 
-    pub fn label(&self) -> &'static str {
+    pub fn icon_name(&self) -> &'static str {
         match self.state {
-            ConnectionState::Connected => "TB on",
-            ConnectionState::Unauthorized => "TB !",
-            ConnectionState::Disconnected => "TB off",
+            ConnectionState::Connected => "thunderbolt-symbolic",
+            ConnectionState::Unauthorized => "dialog-warning-symbolic",
+            ConnectionState::Disconnected => "thunderbolt-acquiring-symbolic",
         }
     }
 
@@ -186,10 +186,7 @@ impl ksni::Tray for ThunderTray {
     }
 
     fn icon_name(&self) -> String {
-        match self.status.state {
-            ConnectionState::Unauthorized => "thunderbolt-acquiring-symbolic".to_owned(),
-            _ => "thunderbolt-symbolic".to_owned(),
-        }
+        self.status.icon_name().to_owned()
     }
 
     fn status(&self) -> Status {
@@ -201,16 +198,16 @@ impl ksni::Tray for ThunderTray {
     }
 
     fn x_ayatana_label(&self) -> String {
-        self.status.label().to_owned()
+        String::new()
     }
 
     fn x_ayatana_label_guide(&self) -> String {
-        "TB off".to_owned()
+        String::new()
     }
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            icon_name: "thunderbolt-symbolic".to_owned(),
+            icon_name: self.status.icon_name().to_owned(),
             title: "Thunderman".to_owned(),
             description: self.status.description(),
             ..Default::default()
@@ -365,7 +362,7 @@ mod tests {
         let snapshot = Snapshot::default();
         let status = TrayStatus::from_snapshot(&snapshot);
         assert_eq!(status.state, ConnectionState::Disconnected);
-        assert_eq!(status.label(), "TB off");
+        assert_eq!(status.icon_name(), "thunderbolt-acquiring-symbolic");
         assert_eq!(
             status.description(),
             "No Thunderbolt device connected"
@@ -380,7 +377,7 @@ mod tests {
         };
         let status = TrayStatus::from_snapshot(&snapshot);
         assert_eq!(status.state, ConnectionState::Connected);
-        assert_eq!(status.label(), "TB on");
+        assert_eq!(status.icon_name(), "thunderbolt-symbolic");
         assert!(status.description().contains("ASMedia 246x"));
         assert_eq!(status.menu_label(), "Connected: ASMedia 246x");
     }
@@ -393,7 +390,7 @@ mod tests {
         };
         let status = TrayStatus::from_snapshot(&snapshot);
         assert_eq!(status.state, ConnectionState::Unauthorized);
-        assert_eq!(status.label(), "TB !");
+        assert_eq!(status.icon_name(), "dialog-warning-symbolic");
     }
 
     #[test]
@@ -417,7 +414,7 @@ mod tests {
         };
         let status = TrayStatus::from_snapshot(&snapshot);
         assert_eq!(status.state, ConnectionState::Connected);
-        assert_eq!(status.label(), "TB on");
+        assert_eq!(status.icon_name(), "thunderbolt-symbolic");
         assert_eq!(status.nvme_devices.len(), 1);
     }
 
@@ -435,7 +432,7 @@ mod tests {
         };
         let status = TrayStatus::from_snapshot(&snapshot);
         assert_eq!(status.state, ConnectionState::Connected);
-        assert_eq!(status.label(), "TB on");
+        assert_eq!(status.icon_name(), "thunderbolt-symbolic");
         assert!(status.description().contains("Thunderbolt GPU"));
         assert_eq!(status.menu_label(), "Connected: 1 Thunderbolt GPU");
     }
