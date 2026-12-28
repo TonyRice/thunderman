@@ -988,6 +988,7 @@ pub struct PcieDisplayDevice {
     pub cards: Vec<String>,
     pub render_nodes: Vec<String>,
     pub connectors: Vec<DisplayConnector>,
+    pub performance_level: Option<String>,
 }
 
 impl NvmeDevice {
@@ -1138,6 +1139,26 @@ fn discover_pcie_displays(topology: &TbTopology) -> Vec<PcieDisplayDevice> {
         cards.sort();
         render_nodes.sort();
 
+        let mut performance_level = cards.iter().find_map(|card| {
+            let path = Path::new("/sys/class/drm")
+                .join(card)
+                .join("device")
+                .join("power_dpm_force_performance_level");
+            if path.is_file() {
+                Some(read_trim(&path).unwrap_or_default())
+            } else {
+                None
+            }
+        });
+        if performance_level.is_none() {
+            let path = Path::new(PCI_DEVICES)
+                .join(&pci_bdf)
+                .join("power_dpm_force_performance_level");
+            if path.is_file() {
+                performance_level = Some(read_trim(&path).unwrap_or_default());
+            }
+        }
+
         let mut connectors = Vec::new();
         for card in &cards {
             let connector_prefix = format!("{card}-");
@@ -1173,6 +1194,7 @@ fn discover_pcie_displays(topology: &TbTopology) -> Vec<PcieDisplayDevice> {
             cards,
             render_nodes,
             connectors,
+            performance_level,
         });
     }
 

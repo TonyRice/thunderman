@@ -49,10 +49,22 @@ impl LogItem {
     }
 }
 
+const GPU_PERFORMANCE_LEVELS: [(&str, &str); 8] = [
+    ("auto", "Auto"),
+    ("high", "High"),
+    ("low", "Low"),
+    ("manual", "Manual"),
+    ("profile_standard", "Profile: Standard"),
+    ("profile_min_sclk", "Profile: Min SCLK"),
+    ("profile_min_mclk", "Profile: Min MCLK"),
+    ("profile_peak", "Profile: Peak"),
+];
+
 enum Action {
     Refresh { log: bool },
     EjectNvme { pci_bdf: String },
     EjectGpu { pci_bdf: String },
+    SetGpuPerformance { pci_bdf: String, level: String },
     SetTbAuthorized { sysfs_name: String, authorized: bool },
     ForgetTb { uuid: String },
 }
@@ -81,6 +93,7 @@ pub enum Msg {
     EjectConfirmed(String),
     DisconnectGpuRequested(String),
     DisconnectGpuConfirmed(String),
+    GpuPerformanceRequested { pci_bdf: String, level: String },
     AuthorizeTb(String),
     DeauthorizeRequested(String),
     DeauthorizeConfirmed(String),
@@ -727,6 +740,24 @@ impl SimpleComponent for AppModel {
                     })
                     .unwrap_or_else(|| "Safely disconnecting GPU…".to_owned());
                 self.dispatch(Action::EjectGpu { pci_bdf }, label);
+            }
+            Msg::GpuPerformanceRequested { pci_bdf, level } => {
+                let human = GPU_PERFORMANCE_LEVELS
+                    .iter()
+                    .find(|(value, _)| *value == level)
+                    .map(|(_, label)| (*label).to_owned())
+                    .unwrap_or_else(|| level.clone());
+                let model = self
+                    .snapshot
+                    .pcie_displays
+                    .iter()
+                    .find(|device| device.pci_bdf == pci_bdf)
+                    .map(PcieDisplayDevice::display_name)
+                    .unwrap_or_else(|| pci_bdf.clone());
+                self.dispatch(
+                    Action::SetGpuPerformance { pci_bdf, level },
+                    format!("Setting {model} performance to {human}…"),
+                );
             }
             Msg::AuthorizeTb(sysfs_name) => {
                 let label = format!("Authorizing Thunderbolt device {sysfs_name}…");
@@ -1474,6 +1505,38 @@ fn rebuild_pcie_displays(
         );
         card.add(&functions_row);
 
+        if let Some(current_level) = &device.performance_level {
+            let combo = adw::ComboRow::new();
+            combo.set_use_markup(false);
+            combo.set_title("Performance level");
+            combo.set_subtitle(
+                "power_dpm_force_performance_level · Auto restores the driver default",
+            );
+            let labels: Vec<&str> = GPU_PERFORMANCE_LEVELS
+                .iter()
+                .map(|(_, label)| *label)
+                .collect();
+            combo.set_model(Some(&gtk::StringList::new(&labels)));
+            let selected = GPU_PERFORMANCE_LEVELS
+                .iter()
+                .position(|(value, _)| value.eq_ignore_ascii_case(current_level.trim()))
+                .unwrap_or(0) as u32;
+            combo.set_selected(selected);
+            combo.set_sensitive(!busy);
+            let bdf = device.pci_bdf.clone();
+            let sender = sender.clone();
+            combo.connect_selected_notify(move |combo| {
+                let Some((level, _)) = GPU_PERFORMANCE_LEVELS.get(combo.selected() as usize) else {
+                    return;
+                };
+                sender.input(Msg::GpuPerformanceRequested {
+                    pci_bdf: bdf.clone(),
+                    level: (*level).to_owned(),
+                });
+            });
+            card.add(&combo);
+        }
+
         let displays_row = action_row("Display outputs");
         if device.connectors.is_empty() {
             displays_row.set_subtitle("No DRM display connectors reported");
@@ -1718,6 +1781,13 @@ fn worker_loop(rx: mpsc::Receiver<Action>, tx: mpsc::Sender<Event>) {
             }
             Action::EjectGpu { pci_bdf } => {
                 let response = privileged::call_helper(&HelperRequest::EjectGpu { pci_bdf });
+                finish_action(response, &tx);
+            }
+            Action::SetGpuPerformance { pci_bdf, level } => {
+                let response = privileged::call_helper(&HelperRequest::SetGpuPerformance {
+                    pci_bdf,
+                    level,
+                });
                 finish_action(response, &tx);
             }
             Action::SetTbAuthorized {

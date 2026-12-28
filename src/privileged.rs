@@ -19,6 +19,10 @@ pub enum HelperRequest {
     EjectGpu {
         pci_bdf: String,
     },
+    SetGpuPerformance {
+        pci_bdf: String,
+        level: String,
+    },
     SetTbAuthorized {
         sysfs_name: String,
         authorized: bool,
@@ -107,6 +111,9 @@ pub fn execute(request: HelperRequest) -> HelperResponse {
     let result = match request {
         HelperRequest::EjectNvme { pci_bdf } => safe_eject_nvme(&pci_bdf, &mut logs),
         HelperRequest::EjectGpu { pci_bdf } => safe_disconnect_gpu(&pci_bdf, &mut logs),
+        HelperRequest::SetGpuPerformance { pci_bdf, level } => {
+            set_gpu_performance(&pci_bdf, &level, &mut logs)
+        }
         HelperRequest::SetTbAuthorized {
             sysfs_name,
             authorized,
@@ -580,6 +587,116 @@ fn gpu_open_users(display: &sysfs::PcieDisplayDevice) -> Vec<String> {
         }
     }
     findings.into_iter().collect()
+}
+
+const GPU_PERFORMANCE_LEVELS: [&str; 8] = [
+    "auto",
+    "low",
+    "high",
+    "manual",
+    "profile_standard",
+    "profile_min_sclk",
+    "profile_min_mclk",
+    "profile_peak",
+];
+
+fn set_gpu_performance(
+    pci_bdf: &str,
+    level: &str,
+    logs: &mut Vec<CmdResult>,
+) -> Result<String, String> {
+    if !sysfs::is_bdf(pci_bdf) {
+        return Err("Invalid PCI address.".to_owned());
+    }
+    if !GPU_PERFORMANCE_LEVELS.contains(&level) {
+        return Err(format!(
+            "Unsupported GPU performance level “{level}”. Allowed: {}.",
+            GPU_PERFORMANCE_LEVELS.join(", ")
+        ));
+    }
+    let pci_dir = PathBuf::from(sysfs::PCI_DEVICES).join(pci_bdf);
+    if !pci_dir.exists() {
+        return Err(format!("PCI device {pci_bdf} is no longer present."));
+    }
+    let pci_real = fs::canonicalize(&pci_dir).unwrap_or_else(|_| pci_dir.clone());
+    let snapshot = sysfs::discover_snapshot(None);
+    let Some(display) = snapshot
+        .pcie_displays
+        .iter()
+        .find(|display| display.pci_bdf == pci_bdf)
+    else {
+        return Err(format!(
+            "No GPU/display controller found at PCI address {pci_bdf}."
+        ));
+    };
+
+    let mut wrote = false;
+    for card in &display.cards {
+        let card_dir = Path::new("/sys/class/drm").join(card);
+        let device_link = card_dir.join("device");
+        let Ok(device_real) = fs::canonicalize(&device_link) else {
+            continue;
+        };
+        if device_real != pci_real {
+            continue;
+        }
+        let attr = device_link.join("power_dpm_force_performance_level");
+        if !attr.is_file() {
+            continue;
+        }
+        let command = format!(
+            "echo {level} > /sys/class/drm/{card}/device/power_dpm_force_performance_level"
+        );
+        match fs::write(&attr, format!("{level}\n")) {
+            Ok(()) => {
+                logs.push(note(
+                    &command,
+                    &format!("GPU performance level set to {level}"),
+                    true,
+                ));
+                wrote = true;
+            }
+            Err(err) => {
+                logs.push(note(&command, &err.to_string(), false));
+                return Err(format!(
+                    "Could not set GPU performance level to {level}: {err}"
+                ));
+            }
+        }
+    }
+
+    if !wrote {
+        let attr = pci_dir.join("power_dpm_force_performance_level");
+        if attr.is_file() {
+            let command = format!(
+                "echo {level} > /sys/bus/pci/devices/{pci_bdf}/power_dpm_force_performance_level"
+            );
+            match fs::write(&attr, format!("{level}\n")) {
+                Ok(()) => {
+                    logs.push(note(
+                        &command,
+                        &format!("GPU performance level set to {level}"),
+                        true,
+                    ));
+                    wrote = true;
+                }
+                Err(err) => {
+                    logs.push(note(&command, &err.to_string(), false));
+                    return Err(format!(
+                        "Could not set GPU performance level to {level}: {err}"
+                    ));
+                }
+            }
+        }
+    }
+
+    if !wrote {
+        return Err(format!(
+            "GPU {pci_bdf} does not expose power_dpm_force_performance_level; it may not be an amdgpu device."
+        ));
+    }
+
+    Ok(format!("GPU performance level set to {level}."))
 }
 
 fn safe_disconnect_gpu(pci_bdf: &str, logs: &mut Vec<CmdResult>) -> Result<String, String> {

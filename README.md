@@ -17,6 +17,8 @@ external daemon.
 - **Safe eGPU disconnect** — checks display outputs and GPU users, then removes
   the GPU and its HDMI audio function from the PCI bus so the enclosure can be
   unplugged safely.
+- **GPU performance levels** — per-GPU selector for AMD DPM levels such as
+  `Auto`, `High`, `Low`, and profile presets.
 - **Thunderbolt management** — inspect domains, root ports, security level,
   IOMMU protection, connected/stored devices, authorize/deauthorize (when
   supported by the controller), and forget stored devices.
@@ -70,6 +72,20 @@ For a Thunderbolt-attached display controller, the helper:
 The Thunderbolt controller remains authorized (needed on controllers where
 `deauthorization=0`), and the enclosure can be unplugged after the helper
 reports success.
+
+### GPU performance level
+
+For a GPU that exposes `power_dpm_force_performance_level` (AMD `amdgpu`), the
+GPU card includes a **Performance level** selector:
+
+- `Auto` (driver default), `High`, `Low`, `Manual`, and the `profile_standard`,
+  `profile_min_sclk`, `profile_min_mclk`, and `profile_peak` presets.
+- The privileged helper validates the request and writes only to the selected
+  GPU's `/sys/class/drm/<card>/device/power_dpm_force_performance_level`.
+- Selecting `Auto` restores the driver's default behavior.
+- This controls amdgpu DPM clocks/power state (GPU performance), not the PCIe
+  link speed. The setting is not persisted across GPU removal/reconnect; the
+  driver returns to its default on probe.
 
 ### Top-bar indicator
 
@@ -205,6 +221,8 @@ Writes made through the privileged `pkexec` helper:
 
 - `/sys/bus/pci/devices/<bdf>/remove`
 - `/sys/bus/thunderbolt/devices/<name>/authorized`
+- `/sys/class/drm/<card>/device/power_dpm_force_performance_level` (GPU
+  performance level)
 - `boltctl forget <uuid>`
 
 User files:
@@ -217,8 +235,9 @@ User files:
 ## Security model
 
 - The GUI runs as your user; read-only polling never prompts for a password.
-- Mutating operations prompt once through `pkexec` and run the same binary in
-  `--helper` mode with a JSON request over stdin.
+- Each mutating operation (safe eject/disconnect, authorization changes, GPU
+  performance level, forget) prompts once through `pkexec` and runs the same
+  binary in `--helper` mode with a JSON request over stdin.
 - The helper re-discovers block devices, mountpoints, holders, and process
   users from the kernel instead of trusting UI state.
 - Safe eject/disconnect refuses internal or non-Thunderbolt PCI devices and
