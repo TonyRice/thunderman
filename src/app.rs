@@ -1,4 +1,5 @@
 use crate::exec::{result_output, run_spec, CmdResult, CmdSpec};
+use crate::lid;
 use crate::privileged::{self, HelperRequest, HelperResponse};
 use crate::settings::{self, Settings};
 use crate::startup;
@@ -67,6 +68,7 @@ enum Action {
     SetGpuPerformance { pci_bdf: String, level: String },
     SetTbAuthorized { sysfs_name: String, authorized: bool },
     ForgetTb { uuid: String },
+    SetLidLock { enabled: bool },
 }
 
 #[derive(Debug)]
@@ -102,6 +104,7 @@ pub enum Msg {
     ClearLogs,
     AutostartToggled(bool),
     ShowInternalToggled(bool),
+    LidLockToggled(bool),
     ShowWindow(Option<String>),
     HideToTray,
     Quit,
@@ -119,6 +122,7 @@ pub struct AppWidgets {
     empty_box: gtk::Box,
     autostart_switch: adw::SwitchRow,
     show_internal_switch: adw::SwitchRow,
+    lid_lock_switch: adw::SwitchRow,
     syncing: Rc<Cell<bool>>,
     status_label: gtk::Label,
     refresh_button: gtk::Button,
@@ -502,7 +506,7 @@ impl SimpleComponent for AppModel {
         }
         let (devices_page, nvme_box, pcie_box, tb_box, domain_box, empty_box) =
             build_devices_page();
-        let (settings_page, autostart_switch, show_internal_switch) =
+        let (settings_page, autostart_switch, show_internal_switch, lid_lock_switch) =
             build_settings_page(&sender, &syncing);
         let (diagnostics_page, diag) = build_diagnostics_page(&sender);
 
@@ -656,6 +660,7 @@ impl SimpleComponent for AppModel {
             empty_box,
             autostart_switch,
             show_internal_switch,
+            lid_lock_switch,
             syncing,
             status_label,
             refresh_button,
@@ -853,6 +858,16 @@ impl SimpleComponent for AppModel {
                     }
                 }
             }
+            Msg::LidLockToggled(enabled) => {
+                self.dispatch(
+                    Action::SetLidLock { enabled },
+                    if enabled {
+                        "Applying lid-close lock configuration (pkexec)…"
+                    } else {
+                        "Restoring default lid-close behavior (pkexec)…"
+                    },
+                );
+            }
             Msg::ShowWindow(token) => {
                 if let Some(token) = token.as_deref() {
                     self.window.set_startup_id(token);
@@ -888,6 +903,11 @@ impl SimpleComponent for AppModel {
                 .show_internal_switch
                 .set_active(self.settings.show_internal_devices);
         }
+        let lid_enabled = lid::is_enabled();
+        if widgets.lid_lock_switch.is_active() != lid_enabled {
+            widgets.lid_lock_switch.set_active(lid_enabled);
+        }
+        widgets.lid_lock_switch.set_sensitive(!self.busy);
         widgets.syncing.set(false);
         widgets.refresh_button.set_sensitive(!self.busy);
         widgets.busy_spinner.set_visible(self.busy);
@@ -1116,13 +1136,18 @@ fn build_devices_page() -> (
 fn build_settings_page(
     sender: &ComponentSender<AppModel>,
     syncing: &Rc<Cell<bool>>,
-) -> (gtk::ScrolledWindow, adw::SwitchRow, adw::SwitchRow) {
+) -> (
+    gtk::ScrolledWindow,
+    adw::SwitchRow,
+    adw::SwitchRow,
+    adw::SwitchRow,
+) {
     let page = page_box();
 
     let intro = group("Settings");
     let note = action_row("Preferences");
     note.set_subtitle(
-        "Changes apply immediately and are saved in ~/.config/thunderman/settings.json.",
+        "App preferences are saved in ~/.config/thunderman/settings.json. Options marked as privileged use pkexec to change system files.",
     );
     intro.add(&note);
     page.append(&intro);
@@ -1172,7 +1197,31 @@ fn build_settings_page(
     devices_group.add(&show_internal_switch);
     page.append(&devices_group);
 
-    (scroll_page(&page), autostart_switch, show_internal_switch)
+    let lid_group = group("Power and lid");
+    let lid_lock_switch = adw::SwitchRow::new();
+    lid_lock_switch.set_use_markup(false);
+    lid_lock_switch.set_title("Lock screen instead of suspending on lid close");
+    lid_lock_switch.set_subtitle(
+        "Useful with an eGPU attached. Writes /etc/systemd/logind.conf.d/99-lid.conf (lock on battery/external power, ignore when docked) and reloads systemd-logind.",
+    );
+    {
+        let sender = sender.clone();
+        let syncing = syncing.clone();
+        lid_lock_switch.connect_active_notify(move |switch| {
+            if !syncing.get() {
+                sender.input(Msg::LidLockToggled(switch.is_active()));
+            }
+        });
+    }
+    lid_group.add(&lid_lock_switch);
+    page.append(&lid_group);
+
+    (
+        scroll_page(&page),
+        autostart_switch,
+        show_internal_switch,
+        lid_lock_switch,
+    )
 }
 
 fn build_diagnostics_page(
@@ -1802,6 +1851,10 @@ fn worker_loop(rx: mpsc::Receiver<Action>, tx: mpsc::Sender<Event>) {
             }
             Action::ForgetTb { uuid } => {
                 let response = privileged::call_helper(&HelperRequest::ForgetTb { uuid });
+                finish_action(response, &tx);
+            }
+            Action::SetLidLock { enabled } => {
+                let response = privileged::call_helper(&HelperRequest::SetLidLock { enabled });
                 finish_action(response, &tx);
             }
         }

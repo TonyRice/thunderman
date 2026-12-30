@@ -1,10 +1,11 @@
 use crate::exec::{run_process, run_spec, CmdResult, CmdSpec};
+use crate::lid;
 use crate::sysfs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -29,6 +30,9 @@ pub enum HelperRequest {
     },
     ForgetTb {
         uuid: String,
+    },
+    SetLidLock {
+        enabled: bool,
     },
 }
 
@@ -119,6 +123,7 @@ pub fn execute(request: HelperRequest) -> HelperResponse {
             authorized,
         } => set_tb_authorized(&sysfs_name, authorized, &mut logs),
         HelperRequest::ForgetTb { uuid } => forget_tb(&uuid, &mut logs),
+        HelperRequest::SetLidLock { enabled } => set_lid_lock(enabled, &mut logs),
     };
     let (ok, message) = match result {
         Ok(message) => (true, message),
@@ -966,4 +971,89 @@ fn forget_tb(uuid: &str, logs: &mut Vec<CmdResult>) -> Result<String, String> {
             failure_detail(&result)
         ))
     }
+}
+
+fn set_lid_lock(enabled: bool, logs: &mut Vec<CmdResult>) -> Result<String, String> {
+    let path = Path::new(lid::LID_CONFIG_PATH);
+    if enabled {
+        if let Some(parent) = path.parent() {
+            if let Err(err) = fs::create_dir_all(parent) {
+                let command = format!("mkdir -p {}", parent.display());
+                logs.push(note(&command, &err.to_string(), false));
+                return Err(format!(
+                    "Could not create {}: {err}",
+                    parent.display()
+                ));
+            }
+        }
+        let command = format!("write {} (mode 0644)", lid::LID_CONFIG_PATH);
+        if let Err(err) = fs::write(path, lid::LID_CONFIG_CONTENT) {
+            logs.push(note(&command, &err.to_string(), false));
+            return Err(format!(
+                "Could not write {}: {err}",
+                lid::LID_CONFIG_PATH
+            ));
+        }
+        if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o644)) {
+            logs.push(note(&command, &err.to_string(), false));
+            return Err(format!(
+                "Could not set permissions on {}: {err}",
+                lid::LID_CONFIG_PATH
+            ));
+        }
+        logs.push(note(
+            &command,
+            &format!(
+                "Wrote lid close configuration:\n{}",
+                lid::LID_CONFIG_CONTENT.trim_end()
+            ),
+            true,
+        ));
+    } else {
+        let command = format!("rm -f {}", lid::LID_CONFIG_PATH);
+        match fs::remove_file(path) {
+            Ok(()) => logs.push(note(&command, "Removed lid close configuration", true)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => logs.push(note(
+                &command,
+                "Lid close configuration was already absent",
+                true,
+            )),
+            Err(err) => {
+                logs.push(note(&command, &err.to_string(), false));
+                return Err(format!(
+                    "Could not remove {}: {err}",
+                    lid::LID_CONFIG_PATH
+                ));
+            }
+        }
+    }
+
+    let reload = run(
+        logs,
+        &CmdSpec::new(
+            "systemctl",
+            vec!["reload".to_owned(), "systemd-logind".to_owned()],
+        )
+        .timeout(30),
+    );
+    if !reload.ok() {
+        let action = if enabled { "written" } else { "removed" };
+        return Err(format!(
+            "{} was {action}, but reloading systemd-logind failed: {}. The change will apply after a reboot.",
+            lid::LID_CONFIG_PATH,
+            failure_detail(&reload)
+        ));
+    }
+
+    Ok(if enabled {
+        format!(
+            "Lid close now locks the screen instead of suspending (including on external power; ignored when docked). Wrote {} and reloaded systemd-logind.",
+            lid::LID_CONFIG_PATH
+        )
+    } else {
+        format!(
+            "Removed {} and reloaded systemd-logind. Lid close behavior has returned to the system default.",
+            lid::LID_CONFIG_PATH
+        )
+    })
 }

@@ -1,5 +1,6 @@
 mod app;
 mod exec;
+mod lid;
 mod privileged;
 mod settings;
 mod startup;
