@@ -28,8 +28,8 @@ external daemon.
 - **Built-in diagnostics** — command log with exit statuses, stdout/stderr and
   copy/clear actions.
 - **Settings** — enable login startup (systemd user service, on by default),
-  optionally show internal devices on the Devices page, and lock the screen
-  instead of suspending when the lid closes (handy with an eGPU attached).
+  optionally show internal devices on the Devices page, and optionally pause
+  lid-close suspend while a Thunderbolt eGPU is attached.
 - **GNOME integration** — hides to the top bar on minimize/close and starts
   hidden at login when login startup is enabled.
 
@@ -88,25 +88,16 @@ GPU card includes a **Performance level** selector:
   link speed. The setting is not persisted across GPU removal/reconnect; the
   driver returns to its default on probe.
 
-### Lid close behavior
+### Conditional eGPU lid behavior
 
-**Settings → Power and lid** includes a switch to lock the screen instead of
-suspending when the lid closes. Enabling it writes
-`/etc/systemd/logind.conf.d/99-lid.conf` through the privileged helper:
-
-```ini
-[Login]
-HandleLidSwitch=lock
-HandleLidSwitchExternalPower=lock
-HandleLidSwitchDocked=ignore
-```
-
-The helper then runs `systemctl reload systemd-logind` so the change takes
-effect immediately. Disabling the switch removes that drop-in and reloads
-`systemd-logind` again. The switch reflects the actual contents of the managed
-drop-in file; if the file is edited manually or removed, Thunderman shows it as
-off unless it matches the configuration above, and enabling the switch replaces
-it with the managed configuration.
+**Settings → Power and lid → Pause lid suspend while eGPU is attached** is
+enabled by default. While a Thunderbolt GPU is detected, Thunderman holds a
+user-level `systemd-inhibit --what=handle-lid-switch --mode=block` inhibitor so
+closing the lid does not suspend the machine. The inhibitor is released as soon
+as the eGPU is disconnected (or safely disconnected from Thunderman), restoring
+normal lid-close suspend behavior. No `/etc/systemd/logind.conf.d` drop-in is
+written or modified, and no root privileges are needed. Thunderman must be
+running for the inhibitor to be held; it starts at login by default.
 
 ### Top-bar indicator
 
@@ -224,8 +215,8 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
 - Click **Safely eject** on an NVMe card or **Safely disconnect GPU** on a GPU
   card, confirm the listed actions, and follow the result message.
 - Use the top-bar indicator for quick access from anywhere on the desktop.
-- Use **Settings** to toggle login startup, reveal internal devices, or lock
-  the screen on lid close instead of suspending.
+- Use **Settings** to toggle login startup, reveal internal devices, or pause
+  lid-close suspend automatically while an eGPU is attached.
 - Use **Logs & Diagnostics** to inspect commands run by the privileged helper.
 
 ## Files and interfaces
@@ -246,8 +237,6 @@ Writes made through the privileged `pkexec` helper:
 - `/sys/class/drm/<card>/device/power_dpm_force_performance_level` (GPU
   performance level)
 - `boltctl forget <uuid>`
-- `/etc/systemd/logind.conf.d/99-lid.conf` (lid-close lock option, plus
-  `systemctl reload systemd-logind`)
 
 User files:
 
@@ -260,9 +249,10 @@ User files:
 
 - The GUI runs as your user; read-only polling never prompts for a password.
 - Each mutating operation (safe eject/disconnect, authorization changes, GPU
-  performance level, forget, lid-close configuration) prompts once through
-  `pkexec` and runs the same binary in `--helper` mode with a JSON request over
-  stdin.
+  performance level, forget) prompts once through `pkexec` and runs the same
+  binary in `--helper` mode with a JSON request over stdin.
+- The conditional eGPU lid-suspend pause uses only an unprivileged per-session
+  `systemd-inhibit` lock held while Thunderman sees a Thunderbolt GPU.
 - The helper re-discovers block devices, mountpoints, holders, and process
   users from the kernel instead of trusting UI state.
 - Safe eject/disconnect refuses internal or non-Thunderbolt PCI devices and
@@ -288,11 +278,11 @@ User files:
   block device and retry. Lazy/forced unmount is intentionally not used.
 - **pkexec cancelled**: the operation aborts and the reason is shown in the
   status line; read-only polling continues.
-- **Closing the lid still suspends**: enable **Settings → Power and lid → Lock
-  screen instead of suspending on lid close**, or verify
-  `/etc/systemd/logind.conf.d/99-lid.conf` exists and run
-  `systemctl reload systemd-logind`. Drop-ins sorted after `99-lid.conf` can
-  override it if they set the same keys.
+- **Closing the lid still suspends with an eGPU attached**: enable
+  **Settings → Power and lid → Pause lid suspend while eGPU is attached** and
+  keep Thunderman running. Check `systemd-inhibit --list` for Thunderman's
+  `handle-lid-switch` inhibitor. This only affects lid-close suspend; GNOME's
+  separate **Automatic Suspend** idle timeout can still suspend the system.
 - **Thunderbolt device not reappearing after suspend/resume**: reset the
   Thunderbolt controller with a reboot if the kernel reports a runtime-PM error
   for the NHI device.
@@ -308,7 +298,7 @@ src/privileged.rs  pkexec helper protocol and safe eject/disconnect logic
 src/tray.rs        StatusNotifierItem top-bar indicator and menu
 src/settings.rs    User settings persistence
 src/startup.rs     systemd user unit / XDG autostart management
-src/lid.rs         Managed logind lid-switch drop-in and state detection
+src/inhibit.rs     Conditional logind lid-switch inhibitor for eGPUs
 src/exec.rs        Command execution, timeouts, and logging
 ```
 

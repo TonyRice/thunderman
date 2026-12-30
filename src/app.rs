@@ -1,5 +1,5 @@
 use crate::exec::{result_output, run_spec, CmdResult, CmdSpec};
-use crate::lid;
+use crate::inhibit::{self, LidSwitchInhibitor};
 use crate::privileged::{self, HelperRequest, HelperResponse};
 use crate::settings::{self, Settings};
 use crate::startup;
@@ -68,7 +68,6 @@ enum Action {
     SetGpuPerformance { pci_bdf: String, level: String },
     SetTbAuthorized { sysfs_name: String, authorized: bool },
     ForgetTb { uuid: String },
-    SetLidLock { enabled: bool },
 }
 
 #[derive(Debug)]
@@ -104,7 +103,7 @@ pub enum Msg {
     ClearLogs,
     AutostartToggled(bool),
     ShowInternalToggled(bool),
-    LidLockToggled(bool),
+    PauseLidSuspendToggled(bool),
     ShowWindow(Option<String>),
     HideToTray,
     Quit,
@@ -122,7 +121,7 @@ pub struct AppWidgets {
     empty_box: gtk::Box,
     autostart_switch: adw::SwitchRow,
     show_internal_switch: adw::SwitchRow,
-    lid_lock_switch: adw::SwitchRow,
+    pause_lid_switch: adw::SwitchRow,
     syncing: Rc<Cell<bool>>,
     status_label: gtk::Label,
     refresh_button: gtk::Button,
@@ -148,6 +147,8 @@ pub struct AppModel {
     tray_sig: String,
     settings: Settings,
     action_tx: MpscSender<Action>,
+    lid_inhibitor: LidSwitchInhibitor,
+    lid_inhibit_error: Option<String>,
 }
 
 impl AppModel {
@@ -178,6 +179,42 @@ impl AppModel {
 
     fn set_status(&mut self, message: impl Into<String>, error: bool) {
         self.status = Some((message.into(), error));
+    }
+
+    fn sync_lid_inhibitor(&mut self) {
+        let tb_gpu_attached = self
+            .snapshot
+            .pcie_displays
+            .iter()
+            .any(|device| device.tb_attached);
+        let should_hold = inhibit::should_inhibit(
+            self.settings.pause_lid_suspend_with_egpu,
+            tb_gpu_attached,
+        );
+        let previous_error = self.lid_inhibit_error.take();
+        match self.lid_inhibitor.sync(should_hold) {
+            Ok(()) => {
+                if previous_error.is_some() {
+                    self.set_status(
+                        if should_hold {
+                            "Lid-switch inhibitor is active for the attached Thunderbolt eGPU."
+                        } else {
+                            "Lid-switch inhibitor released."
+                        },
+                        false,
+                    );
+                }
+            }
+            Err(err) => {
+                if previous_error.as_deref() != Some(err.as_str()) {
+                    self.set_status(
+                        format!("Could not pause lid-close suspend for eGPU: {err}"),
+                        true,
+                    );
+                }
+                self.lid_inhibit_error = Some(err);
+            }
+        }
     }
 
     fn present_window(&self) {
@@ -268,6 +305,7 @@ impl AppModel {
                         false,
                     );
                 }
+                self.sync_lid_inhibitor();
             }
             Event::ActionDone {
                 ok,
@@ -283,6 +321,7 @@ impl AppModel {
                 self.snapshot = snapshot;
                 self.update_tray();
                 self.set_status(message, !ok);
+                self.sync_lid_inhibitor();
             }
         }
     }
@@ -506,7 +545,7 @@ impl SimpleComponent for AppModel {
         }
         let (devices_page, nvme_box, pcie_box, tb_box, domain_box, empty_box) =
             build_devices_page();
-        let (settings_page, autostart_switch, show_internal_switch, lid_lock_switch) =
+        let (settings_page, autostart_switch, show_internal_switch, pause_lid_switch) =
             build_settings_page(&sender, &syncing);
         let (diagnostics_page, diag) = build_diagnostics_page(&sender);
 
@@ -639,6 +678,8 @@ impl SimpleComponent for AppModel {
             tray_sig: String::new(),
             settings,
             action_tx,
+            lid_inhibitor: LidSwitchInhibitor::new(),
+            lid_inhibit_error: None,
         };
         if let Some((message, error)) = startup_notice {
             model.status = Some((message, error));
@@ -660,7 +701,7 @@ impl SimpleComponent for AppModel {
             empty_box,
             autostart_switch,
             show_internal_switch,
-            lid_lock_switch,
+            pause_lid_switch,
             syncing,
             status_label,
             refresh_button,
@@ -858,15 +899,28 @@ impl SimpleComponent for AppModel {
                     }
                 }
             }
-            Msg::LidLockToggled(enabled) => {
-                self.dispatch(
-                    Action::SetLidLock { enabled },
-                    if enabled {
-                        "Applying lid-close lock configuration (pkexec)…"
-                    } else {
-                        "Restoring default lid-close behavior (pkexec)…"
-                    },
-                );
+            Msg::PauseLidSuspendToggled(enabled) => {
+                let previous = self.settings.pause_lid_suspend_with_egpu;
+                self.settings.pause_lid_suspend_with_egpu = enabled;
+                match settings::save(&self.settings) {
+                    Ok(()) => {
+                        self.sync_lid_inhibitor();
+                        if self.lid_inhibit_error.is_none() {
+                            self.set_status(
+                                if enabled {
+                                    "Lid suspend pause enabled: it will apply automatically only while a Thunderbolt eGPU is attached."
+                                } else {
+                                    "Lid suspend pause disabled: lid close uses the system default."
+                                },
+                                false,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.settings.pause_lid_suspend_with_egpu = previous;
+                        self.set_status(format!("Could not save settings: {err}"), true);
+                    }
+                }
             }
             Msg::ShowWindow(token) => {
                 if let Some(token) = token.as_deref() {
@@ -903,11 +957,26 @@ impl SimpleComponent for AppModel {
                 .show_internal_switch
                 .set_active(self.settings.show_internal_devices);
         }
-        let lid_enabled = lid::is_enabled();
-        if widgets.lid_lock_switch.is_active() != lid_enabled {
-            widgets.lid_lock_switch.set_active(lid_enabled);
+        if widgets.pause_lid_switch.is_active() != self.settings.pause_lid_suspend_with_egpu {
+            widgets
+                .pause_lid_switch
+                .set_active(self.settings.pause_lid_suspend_with_egpu);
         }
-        widgets.lid_lock_switch.set_sensitive(!self.busy);
+        let tb_gpu_attached = self
+            .snapshot
+            .pcie_displays
+            .iter()
+            .any(|device| device.tb_attached);
+        let lid_subtitle = if !self.settings.pause_lid_suspend_with_egpu {
+            "Disabled: lid close uses the system default even with an eGPU attached."
+        } else if tb_gpu_attached && self.lid_inhibitor.is_held() {
+            "Active: lid-close suspend is inhibited while this Thunderbolt eGPU is attached."
+        } else if tb_gpu_attached {
+            "Inhibitor unavailable — check the status message for details."
+        } else {
+            "Armed: normal lid-close behavior applies until a Thunderbolt eGPU is attached."
+        };
+        widgets.pause_lid_switch.set_subtitle(lid_subtitle);
         widgets.syncing.set(false);
         widgets.refresh_button.set_sensitive(!self.busy);
         widgets.busy_spinner.set_visible(self.busy);
@@ -1147,7 +1216,7 @@ fn build_settings_page(
     let intro = group("Settings");
     let note = action_row("Preferences");
     note.set_subtitle(
-        "App preferences are saved in ~/.config/thunderman/settings.json. Options marked as privileged use pkexec to change system files.",
+        "Changes apply immediately and are saved in ~/.config/thunderman/settings.json.",
     );
     intro.add(&note);
     page.append(&intro);
@@ -1198,29 +1267,29 @@ fn build_settings_page(
     page.append(&devices_group);
 
     let lid_group = group("Power and lid");
-    let lid_lock_switch = adw::SwitchRow::new();
-    lid_lock_switch.set_use_markup(false);
-    lid_lock_switch.set_title("Lock screen instead of suspending on lid close");
-    lid_lock_switch.set_subtitle(
-        "Useful with an eGPU attached. Writes /etc/systemd/logind.conf.d/99-lid.conf (lock on battery/external power, ignore when docked) and reloads systemd-logind.",
+    let pause_lid_switch = adw::SwitchRow::new();
+    pause_lid_switch.set_use_markup(false);
+    pause_lid_switch.set_title("Pause lid suspend while eGPU is attached");
+    pause_lid_switch.set_subtitle(
+        "Uses a temporary logind handle-lid-switch inhibitor only while a Thunderbolt GPU is present. No /etc files are changed; Thunderman must be running.",
     );
     {
         let sender = sender.clone();
         let syncing = syncing.clone();
-        lid_lock_switch.connect_active_notify(move |switch| {
+        pause_lid_switch.connect_active_notify(move |switch| {
             if !syncing.get() {
-                sender.input(Msg::LidLockToggled(switch.is_active()));
+                sender.input(Msg::PauseLidSuspendToggled(switch.is_active()));
             }
         });
     }
-    lid_group.add(&lid_lock_switch);
+    lid_group.add(&pause_lid_switch);
     page.append(&lid_group);
 
     (
         scroll_page(&page),
         autostart_switch,
         show_internal_switch,
-        lid_lock_switch,
+        pause_lid_switch,
     )
 }
 
@@ -1851,10 +1920,6 @@ fn worker_loop(rx: mpsc::Receiver<Action>, tx: mpsc::Sender<Event>) {
             }
             Action::ForgetTb { uuid } => {
                 let response = privileged::call_helper(&HelperRequest::ForgetTb { uuid });
-                finish_action(response, &tx);
-            }
-            Action::SetLidLock { enabled } => {
-                let response = privileged::call_helper(&HelperRequest::SetLidLock { enabled });
                 finish_action(response, &tx);
             }
         }
