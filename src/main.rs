@@ -3,6 +3,7 @@ mod exec;
 mod inhibit;
 mod privileged;
 mod settings;
+mod sleep_hook;
 mod startup;
 mod sysfs;
 mod tray;
@@ -14,6 +15,10 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--helper") {
         let code = privileged::helper_main();
+        std::process::exit(code);
+    }
+    if args.get(1).map(String::as_str) == Some("--sleep-prepare") {
+        let code = privileged::sleep_prepare_main();
         std::process::exit(code);
     }
 

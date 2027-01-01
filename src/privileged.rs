@@ -1,10 +1,11 @@
 use crate::exec::{run_process, run_spec, CmdResult, CmdSpec};
+use crate::sleep_hook;
 use crate::sysfs;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
@@ -29,6 +30,9 @@ pub enum HelperRequest {
     },
     ForgetTb {
         uuid: String,
+    },
+    SetSleepHook {
+        enabled: bool,
     },
 }
 
@@ -119,6 +123,7 @@ pub fn execute(request: HelperRequest) -> HelperResponse {
             authorized,
         } => set_tb_authorized(&sysfs_name, authorized, &mut logs),
         HelperRequest::ForgetTb { uuid } => forget_tb(&uuid, &mut logs),
+        HelperRequest::SetSleepHook { enabled } => set_sleep_hook(enabled, &mut logs),
     };
     let (ok, message) = match result {
         Ok(message) => (true, message),
@@ -966,5 +971,218 @@ fn forget_tb(uuid: &str, logs: &mut Vec<CmdResult>) -> Result<String, String> {
             failure_detail(&result)
         ))
     }
+}
+
+pub fn sleep_prepare_main() -> i32 {
+    std::env::set_var("PATH", HELPER_PATH);
+    let snapshot = sysfs::discover_snapshot(None);
+    let mut gpu_bdfs: Vec<String> = snapshot
+        .pcie_displays
+        .iter()
+        .filter(|display| display.tb_attached)
+        .map(|display| display.pci_bdf.clone())
+        .collect();
+    gpu_bdfs.sort();
+    gpu_bdfs.dedup();
+    if gpu_bdfs.is_empty() {
+        return 0;
+    }
+
+    let mut logs = Vec::new();
+    let mut failed = false;
+    for pci_bdf in gpu_bdfs {
+        let start = logs.len();
+        match safe_disconnect_gpu(&pci_bdf, &mut logs) {
+            Ok(message) => eprintln!("thunderman-sleep-prepare: {message}"),
+            Err(err) => {
+                failed = true;
+                eprintln!("thunderman-sleep-prepare: refusing suspend: {err}");
+            }
+        }
+        for result in &logs[start..] {
+            eprintln!("thunderman-sleep-prepare: $ {}", result.command);
+        }
+    }
+
+    if failed {
+        1
+    } else {
+        // Let udev and the desktop process the GPU removal before freezing userspace.
+        thread::sleep(Duration::from_millis(500));
+        0
+    }
+}
+
+fn set_sleep_hook(enabled: bool, logs: &mut Vec<CmdResult>) -> Result<String, String> {
+    let helper_path = Path::new(sleep_hook::HELPER_PATH);
+    let dropin_path = Path::new(sleep_hook::DROPIN_PATH);
+
+    if enabled {
+        install_sleep_helper(helper_path, logs)?;
+        install_suspend_dropin(dropin_path, logs)?;
+    } else {
+        let dropin_command = format!("rm -f {}", sleep_hook::DROPIN_PATH);
+        match fs::remove_file(dropin_path) {
+            Ok(()) => logs.push(note(
+                &dropin_command,
+                "Removed automatic eGPU suspend configuration",
+                true,
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => logs.push(note(
+                &dropin_command,
+                "Automatic eGPU suspend configuration was already absent",
+                true,
+            )),
+            Err(err) => {
+                logs.push(note(&dropin_command, &err.to_string(), false));
+                return Err(format!(
+                    "Could not remove {}: {err}",
+                    sleep_hook::DROPIN_PATH
+                ));
+            }
+        }
+        if let Some(parent) = dropin_path.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+
+        let helper_command = format!("rm -f {}", sleep_hook::HELPER_PATH);
+        match fs::remove_file(helper_path) {
+            Ok(()) => logs.push(note(
+                &helper_command,
+                "Removed root-owned suspend helper copy",
+                true,
+            )),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => logs.push(note(
+                &helper_command,
+                "Suspend helper copy was already absent",
+                true,
+            )),
+            Err(err) => {
+                logs.push(note(&helper_command, &err.to_string(), false));
+                return Err(format!(
+                    "Removed the suspend drop-in but could not remove {}: {err}",
+                    sleep_hook::HELPER_PATH
+                ));
+            }
+        }
+    }
+
+    let reload = run(
+        logs,
+        &CmdSpec::new("systemctl", vec!["daemon-reload".to_owned()]).timeout(30),
+    );
+    if !reload.ok() {
+        return Err(format!(
+            "systemd suspend hook files were updated, but systemctl daemon-reload failed: {}",
+            failure_detail(&reload)
+        ));
+    }
+
+    Ok(if enabled {
+        "Automatic eGPU disconnect before suspend enabled. The eGPU is safely disconnected before deep sleep and re-enumerated on resume.".to_owned()
+    } else {
+        "Automatic eGPU disconnect before suspend disabled and systemd configuration reloaded."
+            .to_owned()
+    })
+}
+
+fn install_sleep_helper(helper_path: &Path, logs: &mut Vec<CmdResult>) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("Could not locate the running Thunderman binary: {err}"))?;
+    if let Some(parent) = helper_path.parent() {
+        if !parent.is_dir() {
+            let command = format!("mkdir -p {}", parent.display());
+            if let Err(err) = fs::create_dir_all(parent) {
+                logs.push(note(&command, &err.to_string(), false));
+                return Err(format!("Could not create {}: {err}", parent.display()));
+            }
+            logs.push(note(&command, "Created helper directory", true));
+        }
+    }
+
+    let command = format!(
+        "install -o root -g root -m 0755 {} {}",
+        exe.display(),
+        helper_path.display()
+    );
+    let temp_path = helper_path.with_file_name(".thunderman-sleep-helper.tmp");
+    let _ = fs::remove_file(&temp_path);
+    if let Err(err) = fs::copy(&exe, &temp_path) {
+        let _ = fs::remove_file(&temp_path);
+        logs.push(note(&command, &err.to_string(), false));
+        return Err(format!(
+            "Could not copy helper to {}: {err}",
+            helper_path.display()
+        ));
+    }
+    if let Err(err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o755)) {
+        let _ = fs::remove_file(&temp_path);
+        logs.push(note(&command, &err.to_string(), false));
+        return Err(format!(
+            "Could not set permissions on {}: {err}",
+            temp_path.display()
+        ));
+    }
+    if let Err(err) = fs::rename(&temp_path, helper_path) {
+        let _ = fs::remove_file(&temp_path);
+        logs.push(note(&command, &err.to_string(), false));
+        return Err(format!(
+            "Could not install helper at {}: {err}",
+            helper_path.display()
+        ));
+    }
+    logs.push(note(
+        &command,
+        "Installed root-owned suspend helper copy",
+        true,
+    ));
+    Ok(())
+}
+
+fn install_suspend_dropin(dropin_path: &Path, logs: &mut Vec<CmdResult>) -> Result<(), String> {
+    if let Some(parent) = dropin_path.parent() {
+        if !parent.is_dir() {
+            let command = format!("mkdir -p {}", parent.display());
+            if let Err(err) = fs::create_dir_all(parent) {
+                logs.push(note(&command, &err.to_string(), false));
+                return Err(format!("Could not create {}: {err}", parent.display()));
+            }
+            logs.push(note(&command, "Created systemd drop-in directory", true));
+        }
+    }
+
+    let command = format!("write {} (mode 0644)", sleep_hook::DROPIN_PATH);
+    let temp_path = dropin_path.with_file_name(".50-thunderman-egpu.conf.tmp");
+    let _ = fs::remove_file(&temp_path);
+    if let Err(err) = fs::write(&temp_path, sleep_hook::DROPIN_CONTENT) {
+        let _ = fs::remove_file(&temp_path);
+        logs.push(note(&command, &err.to_string(), false));
+        return Err(format!("Could not write {}: {err}", temp_path.display()));
+    }
+    if let Err(err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o644)) {
+        let _ = fs::remove_file(&temp_path);
+        logs.push(note(&command, &err.to_string(), false));
+        return Err(format!(
+            "Could not set permissions on {}: {err}",
+            temp_path.display()
+        ));
+    }
+    if let Err(err) = fs::rename(&temp_path, dropin_path) {
+        let _ = fs::remove_file(&temp_path);
+        logs.push(note(&command, &err.to_string(), false));
+        return Err(format!(
+            "Could not install {}: {err}",
+            dropin_path.display()
+        ));
+    }
+    logs.push(note(
+        &command,
+        &format!(
+            "Installed systemd suspend drop-in:\n{}",
+            sleep_hook::DROPIN_CONTENT.trim_end()
+        ),
+        true,
+    ));
+    Ok(())
 }
 

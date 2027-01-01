@@ -2,6 +2,7 @@ use crate::exec::{result_output, run_spec, CmdResult, CmdSpec};
 use crate::inhibit::{self, LidSwitchInhibitor};
 use crate::privileged::{self, HelperRequest, HelperResponse};
 use crate::settings::{self, Settings};
+use crate::sleep_hook;
 use crate::startup;
 use crate::sysfs::{self, NvmeDevice, PcieDisplayDevice, Snapshot, TbPeripheral};
 use crate::tray::{self, ThunderTray, TrayStatus};
@@ -68,6 +69,7 @@ enum Action {
     SetGpuPerformance { pci_bdf: String, level: String },
     SetTbAuthorized { sysfs_name: String, authorized: bool },
     ForgetTb { uuid: String },
+    SetSleepHook { enabled: bool },
 }
 
 #[derive(Debug)]
@@ -104,6 +106,7 @@ pub enum Msg {
     AutostartToggled(bool),
     ShowInternalToggled(bool),
     PauseLidSuspendToggled(bool),
+    SleepHookToggled(bool),
     ShowWindow(Option<String>),
     HideToTray,
     Quit,
@@ -122,6 +125,7 @@ pub struct AppWidgets {
     autostart_switch: adw::SwitchRow,
     show_internal_switch: adw::SwitchRow,
     pause_lid_switch: adw::SwitchRow,
+    auto_disconnect_switch: adw::SwitchRow,
     syncing: Rc<Cell<bool>>,
     status_label: gtk::Label,
     refresh_button: gtk::Button,
@@ -545,8 +549,13 @@ impl SimpleComponent for AppModel {
         }
         let (devices_page, nvme_box, pcie_box, tb_box, domain_box, empty_box) =
             build_devices_page();
-        let (settings_page, autostart_switch, show_internal_switch, pause_lid_switch) =
-            build_settings_page(&sender, &syncing);
+        let (
+            settings_page,
+            autostart_switch,
+            show_internal_switch,
+            pause_lid_switch,
+            auto_disconnect_switch,
+        ) = build_settings_page(&sender, &syncing);
         let (diagnostics_page, diag) = build_diagnostics_page(&sender);
 
         let stack = adw::ViewStack::new();
@@ -702,6 +711,7 @@ impl SimpleComponent for AppModel {
             autostart_switch,
             show_internal_switch,
             pause_lid_switch,
+            auto_disconnect_switch,
             syncing,
             status_label,
             refresh_button,
@@ -922,6 +932,16 @@ impl SimpleComponent for AppModel {
                     }
                 }
             }
+            Msg::SleepHookToggled(enabled) => {
+                self.dispatch(
+                    Action::SetSleepHook { enabled },
+                    if enabled {
+                        "Installing automatic eGPU suspend disconnect hook (pkexec)…"
+                    } else {
+                        "Removing automatic eGPU suspend disconnect hook (pkexec)…"
+                    },
+                );
+            }
             Msg::ShowWindow(token) => {
                 if let Some(token) = token.as_deref() {
                     self.window.set_startup_id(token);
@@ -977,6 +997,20 @@ impl SimpleComponent for AppModel {
             "Armed: normal lid-close behavior applies until a Thunderbolt eGPU is attached."
         };
         widgets.pause_lid_switch.set_subtitle(lid_subtitle);
+        let auto_disconnect_installed = sleep_hook::is_installed();
+        if widgets.auto_disconnect_switch.is_active() != auto_disconnect_installed {
+            widgets
+                .auto_disconnect_switch
+                .set_active(auto_disconnect_installed);
+        }
+        widgets
+            .auto_disconnect_switch
+            .set_subtitle(if auto_disconnect_installed {
+                "Installed: the eGPU is safely disconnected before suspend and re-enumerated by Thunderbolt on resume. Suspend is refused if it cannot be disconnected safely."
+            } else {
+                "Off: installs a root-owned systemd suspend hook via pkexec so deep sleep works with the eGPU connected."
+            });
+        widgets.auto_disconnect_switch.set_sensitive(!self.busy);
         widgets.syncing.set(false);
         widgets.refresh_button.set_sensitive(!self.busy);
         widgets.busy_spinner.set_visible(self.busy);
@@ -1210,6 +1244,7 @@ fn build_settings_page(
     adw::SwitchRow,
     adw::SwitchRow,
     adw::SwitchRow,
+    adw::SwitchRow,
 ) {
     let page = page_box();
 
@@ -1283,6 +1318,23 @@ fn build_settings_page(
         });
     }
     lid_group.add(&pause_lid_switch);
+
+    let auto_disconnect_switch = adw::SwitchRow::new();
+    auto_disconnect_switch.set_use_markup(false);
+    auto_disconnect_switch.set_title("Automatically disconnect eGPU before suspend");
+    auto_disconnect_switch.set_subtitle(
+        "Off: installs a root-owned systemd suspend hook via pkexec so deep sleep works with the eGPU connected.",
+    );
+    {
+        let sender = sender.clone();
+        let syncing = syncing.clone();
+        auto_disconnect_switch.connect_active_notify(move |switch| {
+            if !syncing.get() {
+                sender.input(Msg::SleepHookToggled(switch.is_active()));
+            }
+        });
+    }
+    lid_group.add(&auto_disconnect_switch);
     page.append(&lid_group);
 
     (
@@ -1290,6 +1342,7 @@ fn build_settings_page(
         autostart_switch,
         show_internal_switch,
         pause_lid_switch,
+        auto_disconnect_switch,
     )
 }
 
@@ -1920,6 +1973,10 @@ fn worker_loop(rx: mpsc::Receiver<Action>, tx: mpsc::Sender<Event>) {
             }
             Action::ForgetTb { uuid } => {
                 let response = privileged::call_helper(&HelperRequest::ForgetTb { uuid });
+                finish_action(response, &tx);
+            }
+            Action::SetSleepHook { enabled } => {
+                let response = privileged::call_helper(&HelperRequest::SetSleepHook { enabled });
                 finish_action(response, &tx);
             }
         }
