@@ -104,6 +104,7 @@ pub enum Msg {
     ForgetRequested { uuid: String, name: String },
     ForgetConfirmed { uuid: String },
     ClearLogs,
+    LogErrorsOnlyToggled(bool),
     AutostartToggled(bool),
     ShowInternalToggled(bool),
     PauseLidSuspendToggled(bool),
@@ -156,6 +157,7 @@ pub struct AppModel {
     tray_handle: Option<ksni::blocking::Handle<ThunderTray>>,
     tray_sig: String,
     settings: Settings,
+    log_errors_only: bool,
     action_tx: MpscSender<Action>,
     lid_inhibitor: LidSwitchInhibitor,
     lid_inhibit_error: Option<String>,
@@ -275,6 +277,9 @@ impl AppModel {
     fn log_text(&self) -> String {
         let mut text = String::new();
         for item in &self.logs {
+            if self.log_errors_only && item.ok {
+                continue;
+            }
             let state = if item.ok { "✓ ok" } else { "✕ failed" };
             text.push_str(&format!(
                 "{}  {}  {}  {} ms\n",
@@ -291,7 +296,11 @@ impl AppModel {
             text.push('\n');
         }
         if text.is_empty() {
-            text.push_str("No commands logged yet.\n");
+            text.push_str(if self.log_errors_only {
+                "No failed commands logged.\n"
+            } else {
+                "No commands logged yet.\n"
+            });
         }
         text
     }
@@ -730,6 +739,7 @@ impl SimpleComponent for AppModel {
             tray_handle,
             tray_sig: String::new(),
             settings,
+            log_errors_only: false,
             action_tx,
             lid_inhibitor: LidSwitchInhibitor::new(),
             lid_inhibit_error: None,
@@ -916,6 +926,9 @@ impl SimpleComponent for AppModel {
             }
             Msg::ClearLogs => {
                 self.logs.clear();
+            }
+            Msg::LogErrorsOnlyToggled(enabled) => {
+                self.log_errors_only = enabled;
             }
             Msg::AutostartToggled(enabled) => match startup::set_enabled(enabled) {
                 Ok(()) => {
@@ -1109,52 +1122,39 @@ impl SimpleComponent for AppModel {
         } else {
             nvme_summary.join(" · ")
         });
-        let tb_summary = self
+        let domain_count = self.snapshot.domains.len();
+        let iommu_count = self
             .snapshot
             .domains
             .iter()
-            .map(|domain| {
-                format!(
-                    "{} · NHI {} · security {} · IOMMU {} · deauth {} · root port{} {}",
-                    domain.name,
-                    if domain.nhi_bdf.is_empty() {
-                        "?"
-                    } else {
-                        &domain.nhi_bdf
-                    },
-                    if domain.security.is_empty() {
-                        "?"
-                    } else {
-                        &domain.security
-                    },
-                    if domain.iommu_dma_protection {
-                        "on"
-                    } else {
-                        "off"
-                    },
-                    if domain.deauthorization {
-                        "supported"
-                    } else {
-                        "unsupported"
-                    },
-                    if domain.root_ports.len() == 1 { "" } else { "s" },
-                    if domain.root_ports.is_empty() {
-                        "—".to_owned()
-                    } else {
-                        domain.root_ports.join(", ")
-                    }
-                )
-            })
-            .collect::<Vec<_>>();
-        widgets.diag_tb_row.set_subtitle(&format!(
-            "{} · {} Thunderbolt device(s)",
-            if tb_summary.is_empty() {
-                "No Thunderbolt domains".to_owned()
-            } else {
-                tb_summary.join(" · ")
-            },
-            self.snapshot.tb_devices.len()
-        ));
+            .filter(|domain| domain.iommu_dma_protection)
+            .count();
+        let deauth_count = self
+            .snapshot
+            .domains
+            .iter()
+            .filter(|domain| domain.deauthorization)
+            .count();
+        let device_count = self.snapshot.tb_devices.len();
+        widgets.diag_tb_row.set_subtitle(&if domain_count == 0 {
+            format!(
+                "No Thunderbolt domains · {} Thunderbolt device record{}",
+                device_count,
+                if device_count == 1 { "" } else { "s" }
+            )
+        } else {
+            format!(
+                "{} domain{} · {} device{} · IOMMU {}/{} · deauthorization {}/{}",
+                domain_count,
+                if domain_count == 1 { "" } else { "s" },
+                device_count,
+                if device_count == 1 { "" } else { "s" },
+                iommu_count,
+                domain_count,
+                deauth_count,
+                domain_count
+            )
+        });
         let visible_nvme: Vec<NvmeDevice> = self
             .snapshot
             .nvme
@@ -1173,16 +1173,16 @@ impl SimpleComponent for AppModel {
         let hidden_gpu = self.snapshot.pcie_displays.len() - visible_pcie.len();
 
         let visibility_note = if self.settings.show_internal_devices {
-            format!(
-                "Showing all devices, including {hidden_nvme} internal NVMe controller(s) and {hidden_gpu} internal display controller(s)."
-            )
+            "Showing internal NVMe drives and display controllers too.".to_owned()
         } else {
             format!(
-                "Hidden from Devices page: {hidden_nvme} internal NVMe controller(s), {hidden_gpu} internal display controller(s)."
+                "Hidden from Devices: {} internal device{}.",
+                hidden_nvme + hidden_gpu,
+                if hidden_nvme + hidden_gpu == 1 { "" } else { "s" }
             )
         };
         widgets.diag_tools_row.set_subtitle(&format!(
-            "{visibility_note} Safe eject/disconnect and authorization changes use pkexec; polling never prompts. Diagnostics logs privileged actions and manual refreshes.",
+            "{visibility_note} Privileged actions use pkexec; polling stays read-only.",
         ));
 
         let show_empty =
@@ -1508,12 +1508,42 @@ fn build_diagnostics_page(
     page.append(&domain_box);
 
     let log_group = group("Activity log");
-    let log_actions = action_row("Privileged commands and manual refreshes");
+    let log_actions = action_row("Command log");
+    let errors_only_button = gtk::ToggleButton::with_label("Errors only");
+    errors_only_button.add_css_class("flat");
+    let summary_button = gtk::Button::with_label("Copy summary");
     let copy_button = gtk::Button::with_label("Copy all");
     let clear_button = gtk::Button::with_label("Clear");
-    log_actions.add_suffix(&clear_button);
+    log_actions.add_suffix(&errors_only_button);
+    log_actions.add_suffix(&summary_button);
     log_actions.add_suffix(&copy_button);
+    log_actions.add_suffix(&clear_button);
     log_group.add(&log_actions);
+
+    {
+        let sender = sender.clone();
+        errors_only_button.connect_toggled(move |button| {
+            sender.input(Msg::LogErrorsOnlyToggled(button.is_active()));
+        });
+    }
+    {
+        let storage = storage_row.clone();
+        let tb = tb_row.clone();
+        let tools = tools_row.clone();
+        summary_button.connect_clicked(move |button| {
+            let text = format!(
+                "Thunderman {}\n\n{}\n{}\n\n{}\n{}\n\n{}\n{}\n",
+                env!("CARGO_PKG_VERSION"),
+                storage.title(),
+                storage.subtitle().unwrap_or_default(),
+                tb.title(),
+                tb.subtitle().unwrap_or_default(),
+                tools.title(),
+                tools.subtitle().unwrap_or_default(),
+            );
+            button.clipboard().set_text(&text);
+        });
+    }
 
     let log_buffer = gtk::TextBuffer::new(None);
     let log_view = gtk::TextView::with_buffer(&log_buffer);
