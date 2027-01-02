@@ -4,18 +4,12 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub show_internal_devices: bool,
     #[serde(default)]
     pub login_startup_initialized: bool,
-    #[serde(default = "default_true")]
-    pub pause_lid_suspend_with_egpu: bool,
 }
 
 impl Default for Settings {
@@ -23,7 +17,6 @@ impl Default for Settings {
         Self {
             show_internal_devices: false,
             login_startup_initialized: false,
-            pause_lid_suspend_with_egpu: true,
         }
     }
 }
@@ -62,7 +55,6 @@ mod tests {
         let settings = Settings::default();
         assert!(!settings.show_internal_devices);
         assert!(!settings.login_startup_initialized);
-        assert!(settings.pause_lid_suspend_with_egpu);
     }
 
     #[test]
@@ -70,20 +62,20 @@ mod tests {
         let settings = Settings {
             show_internal_devices: true,
             login_startup_initialized: true,
-            pause_lid_suspend_with_egpu: false,
         };
         let json = serde_json::to_string(&settings).unwrap();
         let parsed: Settings = serde_json::from_str(&json).unwrap();
         assert!(parsed.show_internal_devices);
         assert!(parsed.login_startup_initialized);
-        assert!(!parsed.pause_lid_suspend_with_egpu);
     }
 
     #[test]
-    fn old_settings_files_enable_egpu_lid_pause_by_default() {
-        let parsed: Settings =
-            serde_json::from_str(r#"{"show_internal_devices":false,"login_startup_initialized":true}"#)
-                .unwrap();
-        assert!(parsed.pause_lid_suspend_with_egpu);
+    fn old_settings_with_pause_lid_field_still_load() {
+        let parsed: Settings = serde_json::from_str(
+            r#"{"show_internal_devices":true,"login_startup_initialized":true,"pause_lid_suspend_with_egpu":false}"#,
+        )
+        .unwrap();
+        assert!(parsed.show_internal_devices);
+        assert!(parsed.login_startup_initialized);
     }
 }

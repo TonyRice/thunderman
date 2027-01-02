@@ -1,6 +1,5 @@
 mod app;
 mod exec;
-mod inhibit;
 mod privileged;
 mod settings;
 mod sleep_hook;

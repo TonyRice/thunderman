@@ -28,9 +28,9 @@ external daemon.
 - **Built-in diagnostics** — command log with exit statuses, stdout/stderr and
   copy/clear actions.
 - **Settings** — enable login startup (systemd user service, on by default),
-  optionally show internal devices on the Devices page, pause lid-close suspend
-  while a Thunderbolt eGPU is attached, and optionally automatically disconnect
-  the eGPU before deep suspend so it resumes cleanly.
+  optionally show internal devices on the Devices page, and optionally enable
+  deep sleep with an attached Thunderbolt eGPU by safely disconnecting it before
+  suspend.
 - **GNOME integration** — hides to the top bar on minimize/close and starts
   hidden at login when login startup is enabled.
 
@@ -89,23 +89,12 @@ GPU card includes a **Performance level** selector:
   link speed. The setting is not persisted across GPU removal/reconnect; the
   driver returns to its default on probe.
 
-### Conditional eGPU lid behavior
-
-**Settings → Power and lid → Pause lid suspend while eGPU is attached** is
-enabled by default. While a Thunderbolt GPU is detected, Thunderman holds a
-user-level `systemd-inhibit --what=handle-lid-switch --mode=block` inhibitor so
-closing the lid does not suspend the machine. The inhibitor is released as soon
-as the eGPU is disconnected (or safely disconnected from Thunderman), restoring
-normal lid-close suspend behavior. No `/etc/systemd/logind.conf.d` drop-in is
-written or modified, and no root privileges are needed. Thunderman must be
-running for the inhibitor to be held; it starts at login by default.
-
-### Automatic eGPU disconnect before suspend
+### Deep sleep with eGPU attached
 
 Some Thunderbolt eGPU setups hang or leave a black panel after S3 resume when
-the GPU is still bound to `amdgpu` during suspend. **Settings → Power and lid →
-Automatically disconnect eGPU before suspend** installs an opt-in root-owned
-systemd suspend hook:
+the GPU is still bound to `amdgpu` during suspend. **Settings → Sleep & eGPU →
+Deep sleep with eGPU attached** installs an opt-in root-owned systemd suspend
+hook:
 
 - `/usr/local/libexec/thunderman-sleep-helper` — root-owned copy of the
   Thunderman binary.
@@ -118,6 +107,8 @@ On success it removes the GPU PCI functions; the Thunderbolt controller remains
 authorized, so it re-enumerates and reprobes the eGPU automatically on resume. If
 the GPU still has a display connected or is in use, the helper exits non-zero;
 because it is `ExecStartPre`, the suspend is refused instead of risking a hang.
+The refusal reason is recorded in `/run/thunderman-sleep-error` and shown in
+Thunderman as a banner/toast until the next successful suspend or hook toggle.
 
 Toggling the switch requires one `pkexec` authentication to install/update or
 remove the root-owned helper and drop-in, and runs `systemctl daemon-reload`.
@@ -246,9 +237,9 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
 - Click **Safely eject** on an NVMe card or **Safely disconnect GPU** on a GPU
   card, confirm the listed actions, and follow the result message.
 - Use the top-bar indicator for quick access from anywhere on the desktop.
-- Use **Settings** to toggle login startup, reveal internal devices, pause
-  lid-close suspend while an eGPU is attached, or automatically disconnect the
-  eGPU before suspend so deep sleep resumes cleanly.
+- Use **Settings** to toggle login startup, reveal internal devices, or enable
+  deep sleep with an eGPU attached (safely disconnecting it before suspend so it
+  restores on wake).
 - Use **Logs & Diagnostics** to inspect commands run by the privileged helper.
 
 ## Files and interfaces
@@ -272,7 +263,9 @@ Writes made through the privileged `pkexec` helper:
 - `/usr/local/libexec/thunderman-sleep-helper` (optional root-owned sleep
   helper copy)
 - `/etc/systemd/system/systemd-suspend.service.d/50-thunderman-egpu.conf`
-  (optional automatic pre-suspend disconnect hook)
+  (optional deep-sleep pre-suspend disconnect hook)
+- `/run/thunderman-sleep-error` (last pre-suspend refusal reason, cleared on a
+  successful suspend or hook toggle)
 
 User files:
 
@@ -293,8 +286,6 @@ User files:
   `/usr/local/libexec/thunderman-sleep-helper` via a root-owned systemd
   drop-in, and the helper performs safe-disconnect checks before removing GPU
   PCI functions.
-- The conditional eGPU lid-suspend pause uses only an unprivileged per-session
-  `systemd-inhibit` lock held while Thunderman sees a Thunderbolt GPU.
 - The helper re-discovers block devices, mountpoints, holders, and process
   users from the kernel instead of trusting UI state.
 - Safe eject/disconnect refuses internal or non-Thunderbolt PCI devices and
@@ -320,16 +311,18 @@ User files:
   block device and retry. Lazy/forced unmount is intentionally not used.
 - **pkexec cancelled**: the operation aborts and the reason is shown in the
   status line; read-only polling continues.
-- **Closing the lid still suspends with an eGPU attached**: enable
-  **Settings → Power and lid → Pause lid suspend while eGPU is attached** and
-  keep Thunderman running. Check `systemd-inhibit --list` for Thunderman's
-  `handle-lid-switch` inhibitor. This only affects lid-close suspend; GNOME's
-  separate **Automatic Suspend** idle timeout can still suspend the system.
-- **Suspend is refused with an eGPU attached**: the automatic pre-suspend hook
-  could not safely disconnect the GPU (display cable still attached or a process
-  is using the GPU). Disconnect the display/close GPU apps, or temporarily
-  disable **Settings → Power and lid → Automatically disconnect eGPU before
-  suspend**.
+- **Deep sleep fails or black-screens with an eGPU attached**: enable
+  **Settings → Sleep & eGPU → Deep sleep with eGPU attached** and keep
+  Thunderman installed. If you use a narrow display setup where lid close is
+  already ignored by logind, the system's built-in docked behavior still
+  applies.
+- **Suspend is refused with an eGPU attached**: the pre-suspend hook could not
+  safely disconnect the GPU (display cable still attached or a process is using
+  the GPU). Thunderman shows the refusal reason in a banner/toast. Disconnect
+  the display or close GPU apps and retry; you can also temporarily disable
+  **Settings → Sleep & eGPU → Deep sleep with eGPU attached**. This hook only
+  affects lid-close/deep suspend; GNOME's separate **Automatic Suspend** idle
+  timeout can still suspend the system.
 - **Thunderbolt device not reappearing after suspend/resume**: reset the
   Thunderbolt controller with a reboot if the kernel reports a runtime-PM error
   for the NHI device.
@@ -345,7 +338,6 @@ src/privileged.rs  pkexec helper protocol and safe eject/disconnect logic
 src/tray.rs        StatusNotifierItem top-bar indicator and menu
 src/settings.rs    User settings persistence
 src/startup.rs     systemd user unit / XDG autostart management
-src/inhibit.rs     Conditional logind lid-switch inhibitor for eGPUs
 src/sleep_hook.rs  Pre-suspend eGPU disconnect hook paths and state detection
 src/exec.rs        Command execution, timeouts, and logging
 dist/com.local.thunderman.desktop    Desktop launcher entry

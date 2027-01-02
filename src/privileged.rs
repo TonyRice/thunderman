@@ -985,18 +985,19 @@ pub fn sleep_prepare_main() -> i32 {
     gpu_bdfs.sort();
     gpu_bdfs.dedup();
     if gpu_bdfs.is_empty() {
+        sleep_hook::clear_error();
         return 0;
     }
 
     let mut logs = Vec::new();
-    let mut failed = false;
+    let mut errors = Vec::new();
     for pci_bdf in gpu_bdfs {
         let start = logs.len();
         match safe_disconnect_gpu(&pci_bdf, &mut logs) {
             Ok(message) => eprintln!("thunderman-sleep-prepare: {message}"),
             Err(err) => {
-                failed = true;
                 eprintln!("thunderman-sleep-prepare: refusing suspend: {err}");
+                errors.push(err);
             }
         }
         for result in &logs[start..] {
@@ -1004,9 +1005,13 @@ pub fn sleep_prepare_main() -> i32 {
         }
     }
 
-    if failed {
+    if !errors.is_empty() {
+        if let Err(err) = sleep_hook::write_error(&errors.join("\n")) {
+            eprintln!("thunderman-sleep-prepare: could not record refusal: {err}");
+        }
         1
     } else {
+        sleep_hook::clear_error();
         // Let udev and the desktop process the GPU removal before freezing userspace.
         thread::sleep(Duration::from_millis(500));
         0
@@ -1077,12 +1082,12 @@ fn set_sleep_hook(enabled: bool, logs: &mut Vec<CmdResult>) -> Result<String, St
             failure_detail(&reload)
         ));
     }
+    sleep_hook::clear_error();
 
     Ok(if enabled {
-        "Automatic eGPU disconnect before suspend enabled. The eGPU is safely disconnected before deep sleep and re-enumerated on resume.".to_owned()
+        "Deep sleep with eGPU hook enabled. The eGPU is safely disconnected before deep sleep and re-enumerated on resume.".to_owned()
     } else {
-        "Automatic eGPU disconnect before suspend disabled and systemd configuration reloaded."
-            .to_owned()
+        "Deep sleep with eGPU hook disabled and systemd configuration reloaded.".to_owned()
     })
 }
 

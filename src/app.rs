@@ -1,5 +1,4 @@
 use crate::exec::{result_output, run_spec, CmdResult, CmdSpec};
-use crate::inhibit::{self, LidSwitchInhibitor};
 use crate::privileged::{self, HelperRequest, HelperResponse};
 use crate::settings::{self, Settings};
 use crate::sleep_hook;
@@ -107,7 +106,6 @@ pub enum Msg {
     LogErrorsOnlyToggled(bool),
     AutostartToggled(bool),
     ShowInternalToggled(bool),
-    PauseLidSuspendToggled(bool),
     SleepHookToggled(bool),
     ShowWindow(Option<String>),
     HideToTray,
@@ -128,13 +126,14 @@ pub struct AppWidgets {
     empty_state: adw::StatusPage,
     autostart_switch: adw::SwitchRow,
     show_internal_switch: adw::SwitchRow,
-    pause_lid_switch: adw::SwitchRow,
     auto_disconnect_switch: adw::SwitchRow,
     sleep_hook_details: adw::ExpanderRow,
     syncing: Rc<Cell<bool>>,
     toast_overlay: adw::ToastOverlay,
     error_banner: adw::Banner,
+    sleep_error_banner: adw::Banner,
     toast_sig: RefCell<Option<(String, bool)>>,
+    sleep_error_sig: RefCell<Option<u64>>,
     refresh_button: gtk::Button,
     busy_spinner: gtk::Spinner,
     busy_label: gtk::Label,
@@ -159,8 +158,6 @@ pub struct AppModel {
     settings: Settings,
     log_errors_only: bool,
     action_tx: MpscSender<Action>,
-    lid_inhibitor: LidSwitchInhibitor,
-    lid_inhibit_error: Option<String>,
 }
 
 impl AppModel {
@@ -191,42 +188,6 @@ impl AppModel {
 
     fn set_status(&mut self, message: impl Into<String>, error: bool) {
         self.status = Some((message.into(), error));
-    }
-
-    fn sync_lid_inhibitor(&mut self) {
-        let tb_gpu_attached = self
-            .snapshot
-            .pcie_displays
-            .iter()
-            .any(|device| device.tb_attached);
-        let should_hold = inhibit::should_inhibit(
-            self.settings.pause_lid_suspend_with_egpu,
-            tb_gpu_attached,
-        );
-        let previous_error = self.lid_inhibit_error.take();
-        match self.lid_inhibitor.sync(should_hold) {
-            Ok(()) => {
-                if previous_error.is_some() {
-                    self.set_status(
-                        if should_hold {
-                            "Lid-switch inhibitor is active for the attached Thunderbolt eGPU."
-                        } else {
-                            "Lid-switch inhibitor released."
-                        },
-                        false,
-                    );
-                }
-            }
-            Err(err) => {
-                if previous_error.as_deref() != Some(err.as_str()) {
-                    self.set_status(
-                        format!("Could not pause lid-close suspend for eGPU: {err}"),
-                        true,
-                    );
-                }
-                self.lid_inhibit_error = Some(err);
-            }
-        }
     }
 
     fn present_window(&self) {
@@ -340,7 +301,6 @@ impl AppModel {
                         false,
                     );
                 }
-                self.sync_lid_inhibitor();
             }
             Event::ActionDone {
                 ok,
@@ -356,7 +316,6 @@ impl AppModel {
                 self.snapshot = snapshot;
                 self.update_tray();
                 self.set_status(message, !ok);
-                self.sync_lid_inhibitor();
             }
         }
     }
@@ -585,7 +544,6 @@ impl SimpleComponent for AppModel {
             page: settings_page,
             autostart_switch,
             show_internal_switch,
-            pause_lid_switch,
             auto_disconnect_switch,
             sleep_hook_details,
         } = build_settings_page(&sender, &syncing);
@@ -665,9 +623,15 @@ impl SimpleComponent for AppModel {
         error_banner.set_use_markup(false);
         error_banner.set_button_label(Some("Dismiss"));
         error_banner.connect_button_clicked(|banner| banner.set_revealed(false));
+        let sleep_error_banner = adw::Banner::new("");
+        sleep_error_banner.set_revealed(false);
+        sleep_error_banner.set_use_markup(false);
+        sleep_error_banner.set_button_label(Some("Dismiss"));
+        sleep_error_banner.connect_button_clicked(|banner| banner.set_revealed(false));
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&error_banner);
+        content.append(&sleep_error_banner);
         content.append(&stack);
 
         let toolbar = adw::ToolbarView::new();
@@ -741,8 +705,6 @@ impl SimpleComponent for AppModel {
             settings,
             log_errors_only: false,
             action_tx,
-            lid_inhibitor: LidSwitchInhibitor::new(),
-            lid_inhibit_error: None,
         };
         if let Some((message, error)) = startup_notice {
             model.status = Some((message, error));
@@ -764,13 +726,14 @@ impl SimpleComponent for AppModel {
             empty_state,
             autostart_switch,
             show_internal_switch,
-            pause_lid_switch,
             auto_disconnect_switch,
             sleep_hook_details,
             syncing,
             toast_overlay,
             error_banner,
+            sleep_error_banner,
             toast_sig: RefCell::new(None),
+            sleep_error_sig: RefCell::new(None),
             refresh_button,
             busy_spinner,
             busy_label,
@@ -970,36 +933,13 @@ impl SimpleComponent for AppModel {
                     }
                 }
             }
-            Msg::PauseLidSuspendToggled(enabled) => {
-                let previous = self.settings.pause_lid_suspend_with_egpu;
-                self.settings.pause_lid_suspend_with_egpu = enabled;
-                match settings::save(&self.settings) {
-                    Ok(()) => {
-                        self.sync_lid_inhibitor();
-                        if self.lid_inhibit_error.is_none() {
-                            self.set_status(
-                                if enabled {
-                                    "Lid suspend pause enabled: it will apply automatically only while a Thunderbolt eGPU is attached."
-                                } else {
-                                    "Lid suspend pause disabled: lid close uses the system default."
-                                },
-                                false,
-                            );
-                        }
-                    }
-                    Err(err) => {
-                        self.settings.pause_lid_suspend_with_egpu = previous;
-                        self.set_status(format!("Could not save settings: {err}"), true);
-                    }
-                }
-            }
             Msg::SleepHookToggled(enabled) => {
                 self.dispatch(
                     Action::SetSleepHook { enabled },
                     if enabled {
-                        "Installing automatic eGPU suspend disconnect hook (pkexec)…"
+                        "Installing deep sleep eGPU hook (pkexec)…"
                     } else {
-                        "Removing automatic eGPU suspend disconnect hook (pkexec)…"
+                        "Removing deep sleep eGPU hook (pkexec)…"
                     },
                 );
             }
@@ -1039,26 +979,6 @@ impl SimpleComponent for AppModel {
                 .show_internal_switch
                 .set_active(self.settings.show_internal_devices);
         }
-        if widgets.pause_lid_switch.is_active() != self.settings.pause_lid_suspend_with_egpu {
-            widgets
-                .pause_lid_switch
-                .set_active(self.settings.pause_lid_suspend_with_egpu);
-        }
-        let tb_gpu_attached = self
-            .snapshot
-            .pcie_displays
-            .iter()
-            .any(|device| device.tb_attached);
-        let lid_subtitle = if !self.settings.pause_lid_suspend_with_egpu {
-            "Disabled · lid close uses the system default."
-        } else if tb_gpu_attached && self.lid_inhibitor.is_held() {
-            "Active · lid close is inhibited while this eGPU is attached."
-        } else if tb_gpu_attached {
-            "Inhibitor unavailable · check the status message."
-        } else {
-            "Armed · normal lid behavior until a Thunderbolt eGPU is attached."
-        };
-        widgets.pause_lid_switch.set_subtitle(lid_subtitle);
         let auto_disconnect_installed = sleep_hook::is_installed();
         if widgets.auto_disconnect_switch.is_active() != auto_disconnect_installed {
             widgets
@@ -1097,6 +1017,21 @@ impl SimpleComponent for AppModel {
                 widgets.error_banner.set_revealed(*error);
             } else {
                 widgets.error_banner.set_revealed(false);
+            }
+        }
+        let sleep_error = sleep_hook::read_error();
+        let sleep_error_sig = sleep_error.as_ref().map(|(timestamp, _)| *timestamp);
+        if *widgets.sleep_error_sig.borrow() != sleep_error_sig {
+            *widgets.sleep_error_sig.borrow_mut() = sleep_error_sig;
+            if let Some((_, message)) = sleep_error {
+                let title = format!("Suspend refused: {message}");
+                let toast = adw::Toast::new(&title);
+                toast.set_timeout(8);
+                widgets.toast_overlay.add_toast(toast);
+                widgets.sleep_error_banner.set_title(&title);
+                widgets.sleep_error_banner.set_revealed(true);
+            } else {
+                widgets.sleep_error_banner.set_revealed(false);
             }
         }
 
@@ -1325,7 +1260,6 @@ struct SettingsParts {
     page: gtk::ScrolledWindow,
     autostart_switch: adw::SwitchRow,
     show_internal_switch: adw::SwitchRow,
-    pause_lid_switch: adw::SwitchRow,
     auto_disconnect_switch: adw::SwitchRow,
     sleep_hook_details: adw::ExpanderRow,
 }
@@ -1399,39 +1333,9 @@ fn build_settings_page(
     page.append(&devices_group);
 
     let sleep_group = group("Sleep & eGPU");
-    let pause_lid_switch = adw::SwitchRow::new();
-    pause_lid_switch.set_use_markup(false);
-    pause_lid_switch.set_title("Pause lid suspend while eGPU is attached");
-    pause_lid_switch.set_subtitle(
-        "Uses a temporary user-level inhibitor while a Thunderbolt GPU is connected.",
-    );
-    {
-        let sender = sender.clone();
-        let syncing = syncing.clone();
-        pause_lid_switch.connect_active_notify(move |switch| {
-            if !syncing.get() {
-                sender.input(Msg::PauseLidSuspendToggled(switch.is_active()));
-            }
-        });
-    }
-    sleep_group.add(&pause_lid_switch);
-    let pause_details = adw::ExpanderRow::new();
-    pause_details.set_use_markup(false);
-    pause_details.set_title("How lid suspend pause works");
-    pause_details.set_subtitle("No root access or /etc changes required");
-    pause_details.add_row(&settings_details_row(
-        "Mechanism",
-        "Holds a logind handle-lid-switch inhibitor only while a Thunderbolt GPU is present.",
-    ));
-    pause_details.add_row(&settings_details_row(
-        "Requires",
-        "Thunderman running in the top bar (login startup enabled).",
-    ));
-    sleep_group.add(&pause_details);
-
     let auto_disconnect_switch = adw::SwitchRow::new();
     auto_disconnect_switch.set_use_markup(false);
-    auto_disconnect_switch.set_title("Automatically disconnect eGPU before suspend");
+    auto_disconnect_switch.set_title("Deep sleep with eGPU attached");
     auto_disconnect_switch.set_subtitle(
         "Off · installs a system hook so deep sleep works with the eGPU connected.",
     );
@@ -1447,7 +1351,7 @@ fn build_settings_page(
     sleep_group.add(&auto_disconnect_switch);
     let sleep_hook_details = adw::ExpanderRow::new();
     sleep_hook_details.set_use_markup(false);
-    sleep_hook_details.set_title("System hook details");
+    sleep_hook_details.set_title("Deep sleep hook details");
     sleep_hook_details.set_subtitle("Not installed · requires administrator authentication");
     sleep_hook_details.add_row(&settings_details_row(
         "Root helper",
@@ -1483,7 +1387,6 @@ fn build_settings_page(
         page: scroll_page(&page),
         autostart_switch,
         show_internal_switch,
-        pause_lid_switch,
         auto_disconnect_switch,
         sleep_hook_details,
     }
