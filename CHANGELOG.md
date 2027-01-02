@@ -2,6 +2,13 @@
 
 All notable changes to Thunderman are documented in this file.
 
+## [Unreleased]
+
+### Changed
+
+- Split documentation into a concise user-facing `README.md` and a detailed
+  `TECHNICAL.md` reference.
+
 ## [0.2.1] - 2027-01-02
 
 ### Changed
