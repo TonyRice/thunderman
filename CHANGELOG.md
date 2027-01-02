@@ -2,6 +2,16 @@
 
 All notable changes to Thunderman are documented in this file.
 
+## [0.2.1] - 2027-01-02
+
+### Changed
+
+- Added a visual polish pass: native pill-style status badges, icons on rows and
+  action buttons, an accent overview tile, and toast feedback for copying or
+  clearing Diagnostics data.
+- Refreshed README screenshots using the default Adwaita dark theme and Yaru
+  icon theme.
+
 ## [0.2.0] - 2027-01-02
 
 ### Added

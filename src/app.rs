@@ -11,7 +11,7 @@ use crate::ui::devices::{
 };
 use crate::ui::diagnostics::build_diagnostics_page;
 use crate::ui::settings::{build_settings_page, SettingsParts};
-use crate::ui::widgets::{nvme_display_name, tb_display_name, utc_time};
+use crate::ui::widgets::{install_styles, nvme_display_name, tb_display_name, utc_time};
 
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -117,6 +117,7 @@ pub enum Msg {
     ShowWindow(Option<String>),
     HideToTray,
     About,
+    Notify(String),
     Quit,
 }
 
@@ -504,6 +505,7 @@ impl SimpleComponent for AppModel {
 
     fn init_root() -> Self::Root {
         gtk::Window::set_default_icon_name("com.local.thunderman");
+        install_styles();
         adw::ApplicationWindow::builder()
             .title("Thunderman")
             .default_width(900)
@@ -896,6 +898,7 @@ impl SimpleComponent for AppModel {
             }
             Msg::ClearLogs => {
                 self.logs.clear();
+                self.set_status("Cleared activity log.", false);
             }
             Msg::LogErrorsOnlyToggled(enabled) => {
                 self.log_errors_only = enabled;
@@ -964,6 +967,7 @@ impl SimpleComponent for AppModel {
                 }
             }
             Msg::About => self.show_about(),
+            Msg::Notify(message) => self.set_status(message, false),
             Msg::Quit => {
                 if let Some(handle) = self.tray_handle.take() {
                     handle.shutdown().wait();

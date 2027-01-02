@@ -1,5 +1,5 @@
 use crate::app::{AppModel, Msg};
-use crate::ui::widgets::{action_row, group, page_box, scroll_page};
+use crate::ui::widgets::{group, icon_button, icon_row, page_box, scroll_page};
 
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -21,9 +21,9 @@ pub(crate) fn build_diagnostics_page(
     let page = page_box();
 
     let system_group = group("System");
-    let storage_row = action_row("NVMe controllers");
-    let tb_row = action_row("Thunderbolt summary");
-    let tools_row = action_row("Visibility & permissions");
+    let storage_row = icon_row("NVMe controllers", "drive-harddisk-symbolic");
+    let tb_row = icon_row("Thunderbolt summary", "thunderbolt-symbolic");
+    let tools_row = icon_row("Visibility & permissions", "system-users-symbolic");
     system_group.add(&storage_row);
     system_group.add(&tb_row);
     system_group.add(&tools_row);
@@ -34,12 +34,12 @@ pub(crate) fn build_diagnostics_page(
     page.append(&domain_box);
 
     let log_group = group("Activity log");
-    let log_actions = action_row("Command log");
+    let log_actions = icon_row("Command log", "utilities-terminal-symbolic");
     let errors_only_button = gtk::ToggleButton::with_label("Errors only");
     errors_only_button.add_css_class("flat");
-    let summary_button = gtk::Button::with_label("Copy summary");
-    let copy_button = gtk::Button::with_label("Copy all");
-    let clear_button = gtk::Button::with_label("Clear");
+    let summary_button = icon_button("Copy summary", "edit-copy-symbolic");
+    let copy_button = icon_button("Copy all", "edit-copy-symbolic");
+    let clear_button = icon_button("Clear", "user-trash-symbolic");
     log_actions.add_suffix(&errors_only_button);
     log_actions.add_suffix(&summary_button);
     log_actions.add_suffix(&copy_button);
@@ -53,6 +53,7 @@ pub(crate) fn build_diagnostics_page(
         });
     }
     {
+        let sender = sender.clone();
         let storage = storage_row.clone();
         let tb = tb_row.clone();
         let tools = tools_row.clone();
@@ -68,6 +69,7 @@ pub(crate) fn build_diagnostics_page(
                 tools.subtitle().unwrap_or_default(),
             );
             button.clipboard().set_text(&text);
+            sender.input(Msg::Notify("Copied diagnostics summary to clipboard.".to_owned()));
         });
     }
 
@@ -90,10 +92,12 @@ pub(crate) fn build_diagnostics_page(
     page.append(&log_scroll);
 
     {
+        let sender = sender.clone();
         let buffer = log_buffer.clone();
         copy_button.connect_clicked(move |button| {
             let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
             button.clipboard().set_text(&text);
+            sender.input(Msg::Notify("Copied activity log to clipboard.".to_owned()));
         });
     }
     {

@@ -5,6 +5,18 @@ use relm4::gtk;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) fn install_styles() {
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(include_str!("style.css"));
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
 pub(crate) fn nvme_display_name(device: &NvmeDevice) -> String {
     device.display_name()
 }
@@ -43,9 +55,36 @@ pub(crate) fn section_heading(title: &str, count: usize) -> gtk::Label {
 
 pub(crate) fn status_badge(text: &str, class: &str) -> gtk::Label {
     let badge = gtk::Label::new(Some(text));
-    badge.add_css_class("caption");
+    badge.add_css_class("status-pill");
     badge.add_css_class(class);
+    badge.set_valign(gtk::Align::Center);
     badge
+}
+
+pub(crate) fn row_icon(icon_name: &str) -> gtk::Image {
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.add_css_class("row-icon");
+    icon
+}
+
+pub(crate) fn icon_tile(icon_name: &str) -> gtk::Box {
+    let tile = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    tile.add_css_class("icon-tile");
+    tile.set_halign(gtk::Align::Center);
+    tile.set_valign(gtk::Align::Center);
+    let icon = gtk::Image::from_icon_name(icon_name);
+    icon.set_pixel_size(20);
+    tile.append(&icon);
+    tile
+}
+
+pub(crate) fn icon_button(label: &str, icon_name: &str) -> gtk::Button {
+    let button = gtk::Button::new();
+    let content = adw::ButtonContent::new();
+    content.set_icon_name(icon_name);
+    content.set_label(label);
+    button.set_child(Some(&content));
+    button
 }
 
 pub(crate) fn card_details_expander(title: &str, subtitle: &str) -> adw::ExpanderRow {
@@ -53,6 +92,7 @@ pub(crate) fn card_details_expander(title: &str, subtitle: &str) -> adw::Expande
     details.set_use_markup(false);
     details.set_title(title);
     details.set_subtitle(subtitle);
+    details.add_prefix(&row_icon("emblem-system-symbolic"));
     details
 }
 
@@ -73,6 +113,12 @@ pub(crate) fn action_row(title: &str) -> adw::ActionRow {
     let row = adw::ActionRow::new();
     row.set_use_markup(false);
     row.set_title(title);
+    row
+}
+
+pub(crate) fn icon_row(title: &str, icon_name: &str) -> adw::ActionRow {
+    let row = action_row(title);
+    row.add_prefix(&row_icon(icon_name));
     row
 }
 

@@ -1,6 +1,6 @@
 use crate::app::{AppModel, Msg};
 use crate::startup;
-use crate::ui::widgets::{action_row, group, page_box, scroll_page};
+use crate::ui::widgets::{action_row, group, icon_button, icon_row, page_box, row_icon, scroll_page};
 
 use relm4::adw;
 use relm4::adw::prelude::*;
@@ -38,6 +38,7 @@ pub(crate) fn build_settings_page(
         "Starts hidden in the top bar via {}.",
         startup::backend_label()
     ));
+    autostart_switch.add_prefix(&row_icon("system-run-symbolic"));
     {
         let sender = sender.clone();
         let syncing = syncing.clone();
@@ -52,6 +53,7 @@ pub(crate) fn build_settings_page(
     startup_details.set_use_markup(false);
     startup_details.set_title("Login startup details");
     startup_details.set_subtitle("Service files and terminal controls");
+    startup_details.add_prefix(&row_icon("emblem-system-symbolic"));
     startup_details.add_row(&settings_details_row(
         "Active backend",
         startup::backend_label(),
@@ -74,6 +76,7 @@ pub(crate) fn build_settings_page(
     show_internal_switch.set_subtitle(
         "Also show built-in NVMe drives and display controllers on the Devices page.",
     );
+    show_internal_switch.add_prefix(&row_icon("drive-harddisk-symbolic"));
     {
         let sender = sender.clone();
         let syncing = syncing.clone();
@@ -93,6 +96,7 @@ pub(crate) fn build_settings_page(
     auto_disconnect_switch.set_subtitle(
         "Off · installs a system hook so suspend and hibernate work with the eGPU connected.",
     );
+    auto_disconnect_switch.add_prefix(&row_icon("weather-clear-night-symbolic"));
     {
         let sender = sender.clone();
         let syncing = syncing.clone();
@@ -107,6 +111,7 @@ pub(crate) fn build_settings_page(
     sleep_hook_details.set_use_markup(false);
     sleep_hook_details.set_title("Sleep hook details");
     sleep_hook_details.set_subtitle("Not installed · requires administrator authentication");
+    sleep_hook_details.add_prefix(&row_icon("emblem-system-symbolic"));
     sleep_hook_details.add_row(&settings_details_row(
         "Root helper",
         "/usr/local/libexec/thunderman-sleep-helper",
@@ -127,12 +132,12 @@ pub(crate) fn build_settings_page(
     page.append(&sleep_group);
 
     let about_group = group("About");
-    let about_row = action_row("Thunderman");
+    let about_row = icon_row("Thunderman", "help-about-symbolic");
     about_row.set_subtitle(&format!(
         "Version {} · MIT License · github.com/TonyRice/thunderman",
         env!("CARGO_PKG_VERSION")
     ));
-    let about_button = gtk::Button::with_label("About");
+    let about_button = icon_button("About", "help-about-symbolic");
     {
         let sender = sender.clone();
         about_button.connect_clicked(move |_| sender.input(Msg::About));

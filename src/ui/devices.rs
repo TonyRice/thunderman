@@ -1,8 +1,9 @@
 use crate::app::{AppModel, GPU_PERFORMANCE_LEVELS, Msg};
 use crate::sysfs::{self, NvmeDevice, PcieDisplayDevice, TbPeripheral};
 use crate::ui::widgets::{
-    action_row, card_details_expander, escape_markup, format_size, group, nvme_display_name,
-    page_box, scroll_page, section_heading, status_badge, tb_display_name,
+    action_row, card_details_expander, escape_markup, format_size, group, icon_button, icon_row,
+    icon_tile, nvme_display_name, page_box, row_icon, scroll_page, section_heading, status_badge,
+    tb_display_name,
 };
 
 use relm4::adw;
@@ -22,8 +23,7 @@ pub(crate) fn build_devices_page() -> (
 
     let overview_group = group("Overview");
     let summary_row = action_row("Connected devices");
-    let summary_icon = gtk::Image::from_icon_name("thunderbolt-symbolic");
-    summary_row.add_prefix(&summary_icon);
+    summary_row.add_prefix(&icon_tile("thunderbolt-symbolic"));
     summary_row.set_subtitle("Scanning for Thunderbolt devices…");
     overview_group.add(&summary_row);
     page.append(&overview_group);
@@ -77,7 +77,7 @@ pub(crate) fn rebuild_domains(
         group.add(&row);
     } else {
         for domain in domains {
-            let row = action_row(&domain.name);
+            let row = icon_row(&domain.name, "network-wired-symbolic");
             let root_ports = if domain.root_ports.is_empty() {
                 "unknown".to_owned()
             } else {
@@ -103,17 +103,18 @@ pub(crate) fn rebuild_domains(
                 },
                 root_ports
             ));
-            let badge = gtk::Label::new(Some(if domain.iommu_dma_protection {
-                "IOMMU protected"
-            } else {
-                "No IOMMU"
-            }));
-            badge.add_css_class("caption");
-            badge.add_css_class(if domain.iommu_dma_protection {
-                "success"
-            } else {
-                "warning"
-            });
+            let badge = status_badge(
+                if domain.iommu_dma_protection {
+                    "IOMMU protected"
+                } else {
+                    "No IOMMU"
+                },
+                if domain.iommu_dma_protection {
+                    "success"
+                } else {
+                    "warning"
+                },
+            );
             row.add_suffix(&badge);
             group.add(&row);
         }
@@ -154,19 +155,18 @@ pub(crate) fn rebuild_nvme_cards(
                 "Internal"
             },
             if device.tb_attached {
-                "success"
+                "accent"
             } else {
-                "dim-label"
+                "neutral"
             },
         );
         card.set_header_suffix(Some(&badge));
 
         for block in &device.blocks {
-            let row = action_row(&format!(
-                "/dev/{} · {}",
-                block.name,
-                format_size(block.size_bytes)
-            ));
+            let row = icon_row(
+                &format!("/dev/{} · {}", block.name, format_size(block.size_bytes)),
+                "drive-harddisk-symbolic",
+            );
             let mut parts = Vec::new();
             if !block.fstype.is_empty() {
                 parts.push(block.fstype.clone());
@@ -216,12 +216,12 @@ pub(crate) fn rebuild_nvme_cards(
             card.add(&row);
         }
 
-        let actions = action_row("Safe removal");
+        let actions = icon_row("Safe removal", "media-eject-symbolic");
         if device.tb_attached {
             actions.set_subtitle(
                 "Unmounts filesystems, flushes caches, and removes the PCIe device.",
             );
-            let eject_button = gtk::Button::with_label("Safely eject");
+            let eject_button = icon_button("Safely eject", "media-eject-symbolic");
             eject_button.add_css_class("suggested-action");
             eject_button.set_sensitive(!busy);
             let bdf = device.pci_bdf.clone();
@@ -311,9 +311,9 @@ pub(crate) fn rebuild_pcie_displays(
                 "Internal"
             },
             if device.tb_attached {
-                "success"
+                "accent"
             } else {
-                "dim-label"
+                "neutral"
             },
         );
         card.set_header_suffix(Some(&badge));
@@ -323,6 +323,7 @@ pub(crate) fn rebuild_pcie_displays(
             combo.set_use_markup(false);
             combo.set_title("Performance level");
             combo.set_subtitle("AMD DPM preset · Auto restores the driver default");
+            combo.add_prefix(&row_icon("power-profile-performance-symbolic"));
             let labels: Vec<&str> = GPU_PERFORMANCE_LEVELS
                 .iter()
                 .map(|(_, label)| *label)
@@ -348,7 +349,7 @@ pub(crate) fn rebuild_pcie_displays(
             card.add(&combo);
         }
 
-        let displays_row = action_row("Display outputs");
+        let displays_row = icon_row("Display outputs", "video-display-symbolic");
         if device.connectors.is_empty() {
             displays_row.set_subtitle("No display connectors reported");
         } else {
@@ -375,14 +376,14 @@ pub(crate) fn rebuild_pcie_displays(
             let badge = status_badge("Display attached", "warning");
             displays_row.add_suffix(&badge);
         } else if !device.connectors.is_empty() {
-            let badge = status_badge("Outputs idle", "dim-label");
+            let badge = status_badge("Outputs idle", "neutral");
             displays_row.add_suffix(&badge);
         }
         card.add(&displays_row);
 
-        let actions = action_row("Safe disconnect");
+        let actions = icon_row("Safe disconnect", "media-eject-symbolic");
         if device.tb_attached {
-            let button = gtk::Button::with_label("Safely disconnect GPU");
+            let button = icon_button("Safely disconnect GPU", "media-eject-symbolic");
             button.add_css_class("destructive-action");
             if device.has_connected_display() {
                 actions.set_subtitle(&format!(
@@ -504,12 +505,12 @@ pub(crate) fn rebuild_tb_devices(
                 _ => ("Connected", "success"),
             }
         } else {
-            ("Stored · disconnected", "dim-label")
+            ("Stored · disconnected", "neutral")
         };
         let badge = status_badge(badge_text, badge_class);
         card.set_header_suffix(Some(&badge));
 
-        let status_row = action_row("Status");
+        let status_row = icon_row("Status", "network-wired-symbolic");
         let status_subtitle = if device.connected {
             let mut parts = Vec::new();
             if !device.domain.is_empty() {
@@ -535,10 +536,10 @@ pub(crate) fn rebuild_tb_devices(
         card.add(&status_row);
 
         if let Some(sysfs_name) = &device.sysfs_name {
-            let actions = action_row("Actions");
+            let actions = icon_row("Actions", "object-select-symbolic");
             if device.connected && device.authorized == Some(false) {
                 actions.set_subtitle("Authorize this device to create its PCIe tunnels.");
-                let button = gtk::Button::with_label("Authorize");
+                let button = icon_button("Authorize", "object-select-symbolic");
                 button.add_css_class("suggested-action");
                 button.set_sensitive(!busy);
                 let name = sysfs_name.clone();
@@ -551,7 +552,7 @@ pub(crate) fn rebuild_tb_devices(
                 } else {
                     "Not supported by this host controller; use the device-specific eject or disconnect actions."
                 });
-                let button = gtk::Button::with_label("Deauthorize");
+                let button = icon_button("Deauthorize", "process-stop-symbolic");
                 button.add_css_class("destructive-action");
                 button.set_sensitive(!busy && device.deauthorization_supported);
                 if !device.deauthorization_supported {
@@ -568,9 +569,9 @@ pub(crate) fn rebuild_tb_devices(
             }
             card.add(&actions);
         } else if device.stored && !device.uuid.is_empty() {
-            let actions = action_row("Stored device");
+            let actions = icon_row("Stored device", "user-trash-symbolic");
             actions.set_subtitle("Remove this stored authorization from the bolt database.");
-            let button = gtk::Button::with_label("Forget");
+            let button = icon_button("Forget", "user-trash-symbolic");
             button.add_css_class("destructive-action");
             button.set_sensitive(!busy);
             let uuid = device.uuid.clone();
