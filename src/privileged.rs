@@ -996,7 +996,7 @@ pub fn sleep_prepare_main() -> i32 {
         match safe_disconnect_gpu(&pci_bdf, &mut logs) {
             Ok(message) => eprintln!("thunderman-sleep-prepare: {message}"),
             Err(err) => {
-                eprintln!("thunderman-sleep-prepare: refusing suspend: {err}");
+                eprintln!("thunderman-sleep-prepare: refusing sleep: {err}");
                 errors.push(err);
             }
         }
@@ -1020,56 +1020,55 @@ pub fn sleep_prepare_main() -> i32 {
 
 fn set_sleep_hook(enabled: bool, logs: &mut Vec<CmdResult>) -> Result<String, String> {
     let helper_path = Path::new(sleep_hook::HELPER_PATH);
-    let dropin_path = Path::new(sleep_hook::DROPIN_PATH);
+    let hook_path = Path::new(sleep_hook::SLEEP_HOOK_PATH);
+    let dropin_paths = sleep_hook::dropin_paths();
 
     if enabled {
         install_sleep_helper(helper_path, logs)?;
-        install_suspend_dropin(dropin_path, logs)?;
+        for dropin_path in &dropin_paths {
+            let success = format!(
+                "Installed systemd drop-in:\n{}",
+                sleep_hook::DROPIN_CONTENT.trim_end()
+            );
+            install_sleep_file(
+                dropin_path,
+                sleep_hook::DROPIN_CONTENT,
+                0o644,
+                &success,
+                logs,
+            )?;
+        }
+        install_sleep_file(
+            hook_path,
+            sleep_hook::SLEEP_HOOK_CONTENT,
+            0o755,
+            "Installed suspend-then-hibernate hibernate-stage hook",
+            logs,
+        )?;
     } else {
-        let dropin_command = format!("rm -f {}", sleep_hook::DROPIN_PATH);
-        match fs::remove_file(dropin_path) {
-            Ok(()) => logs.push(note(
-                &dropin_command,
-                "Removed automatic eGPU suspend configuration",
-                true,
-            )),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => logs.push(note(
-                &dropin_command,
-                "Automatic eGPU suspend configuration was already absent",
-                true,
-            )),
-            Err(err) => {
-                logs.push(note(&dropin_command, &err.to_string(), false));
-                return Err(format!(
-                    "Could not remove {}: {err}",
-                    sleep_hook::DROPIN_PATH
-                ));
+        for dropin_path in &dropin_paths {
+            remove_sleep_file(
+                dropin_path,
+                "Removed automatic eGPU sleep configuration",
+                "Automatic eGPU sleep configuration was already absent",
+                logs,
+            )?;
+            if let Some(parent) = dropin_path.parent() {
+                let _ = fs::remove_dir(parent);
             }
         }
-        if let Some(parent) = dropin_path.parent() {
-            let _ = fs::remove_dir(parent);
-        }
-
-        let helper_command = format!("rm -f {}", sleep_hook::HELPER_PATH);
-        match fs::remove_file(helper_path) {
-            Ok(()) => logs.push(note(
-                &helper_command,
-                "Removed root-owned suspend helper copy",
-                true,
-            )),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => logs.push(note(
-                &helper_command,
-                "Suspend helper copy was already absent",
-                true,
-            )),
-            Err(err) => {
-                logs.push(note(&helper_command, &err.to_string(), false));
-                return Err(format!(
-                    "Removed the suspend drop-in but could not remove {}: {err}",
-                    sleep_hook::HELPER_PATH
-                ));
-            }
-        }
+        remove_sleep_file(
+            hook_path,
+            "Removed suspend-then-hibernate hibernate-stage hook",
+            "Suspend-then-hibernate hook was already absent",
+            logs,
+        )?;
+        remove_sleep_file(
+            helper_path,
+            "Removed root-owned sleep helper copy",
+            "Sleep helper copy was already absent",
+            logs,
+        )?;
     }
 
     let reload = run(
@@ -1078,16 +1077,16 @@ fn set_sleep_hook(enabled: bool, logs: &mut Vec<CmdResult>) -> Result<String, St
     );
     if !reload.ok() {
         return Err(format!(
-            "systemd suspend hook files were updated, but systemctl daemon-reload failed: {}",
+            "systemd sleep hook files were updated, but systemctl daemon-reload failed: {}",
             failure_detail(&reload)
         ));
     }
     sleep_hook::clear_error();
 
     Ok(if enabled {
-        "Deep sleep with eGPU hook enabled. The eGPU is safely disconnected before deep sleep and re-enumerated on resume.".to_owned()
+        "Sleep eGPU hook enabled. The eGPU is safely disconnected before suspend, hibernate, hybrid sleep, or suspend-then-hibernate and re-enumerated on resume.".to_owned()
     } else {
-        "Deep sleep with eGPU hook disabled and systemd configuration reloaded.".to_owned()
+        "Sleep eGPU hook disabled and systemd configuration reloaded.".to_owned()
     })
 }
 
@@ -1138,33 +1137,43 @@ fn install_sleep_helper(helper_path: &Path, logs: &mut Vec<CmdResult>) -> Result
     }
     logs.push(note(
         &command,
-        "Installed root-owned suspend helper copy",
+        "Installed root-owned sleep helper copy",
         true,
     ));
     Ok(())
 }
 
-fn install_suspend_dropin(dropin_path: &Path, logs: &mut Vec<CmdResult>) -> Result<(), String> {
-    if let Some(parent) = dropin_path.parent() {
+fn install_sleep_file(
+    path: &Path,
+    content: &str,
+    mode: u32,
+    success: &str,
+    logs: &mut Vec<CmdResult>,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
         if !parent.is_dir() {
             let command = format!("mkdir -p {}", parent.display());
             if let Err(err) = fs::create_dir_all(parent) {
                 logs.push(note(&command, &err.to_string(), false));
                 return Err(format!("Could not create {}: {err}", parent.display()));
             }
-            logs.push(note(&command, "Created systemd drop-in directory", true));
+            logs.push(note(&command, "Created systemd sleep configuration directory", true));
         }
     }
 
-    let command = format!("write {} (mode 0644)", sleep_hook::DROPIN_PATH);
-    let temp_path = dropin_path.with_file_name(".50-thunderman-egpu.conf.tmp");
+    let command = format!("write {} (mode {:04o})", path.display(), mode);
+    let temp_name = path
+        .file_name()
+        .map(|name| format!(".{}.tmp", name.to_string_lossy()))
+        .unwrap_or_else(|| ".thunderman-sleep.tmp".to_owned());
+    let temp_path = path.with_file_name(temp_name);
     let _ = fs::remove_file(&temp_path);
-    if let Err(err) = fs::write(&temp_path, sleep_hook::DROPIN_CONTENT) {
+    if let Err(err) = fs::write(&temp_path, content) {
         let _ = fs::remove_file(&temp_path);
         logs.push(note(&command, &err.to_string(), false));
         return Err(format!("Could not write {}: {err}", temp_path.display()));
     }
-    if let Err(err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o644)) {
+    if let Err(err) = fs::set_permissions(&temp_path, fs::Permissions::from_mode(mode)) {
         let _ = fs::remove_file(&temp_path);
         logs.push(note(&command, &err.to_string(), false));
         return Err(format!(
@@ -1172,22 +1181,32 @@ fn install_suspend_dropin(dropin_path: &Path, logs: &mut Vec<CmdResult>) -> Resu
             temp_path.display()
         ));
     }
-    if let Err(err) = fs::rename(&temp_path, dropin_path) {
+    if let Err(err) = fs::rename(&temp_path, path) {
         let _ = fs::remove_file(&temp_path);
         logs.push(note(&command, &err.to_string(), false));
-        return Err(format!(
-            "Could not install {}: {err}",
-            dropin_path.display()
-        ));
+        return Err(format!("Could not install {}: {err}", path.display()));
     }
-    logs.push(note(
-        &command,
-        &format!(
-            "Installed systemd suspend drop-in:\n{}",
-            sleep_hook::DROPIN_CONTENT.trim_end()
-        ),
-        true,
-    ));
+    logs.push(note(&command, success, true));
+    Ok(())
+}
+
+fn remove_sleep_file(
+    path: &Path,
+    removed: &str,
+    absent: &str,
+    logs: &mut Vec<CmdResult>,
+) -> Result<(), String> {
+    let command = format!("rm -f {}", path.display());
+    match fs::remove_file(path) {
+        Ok(()) => logs.push(note(&command, removed, true)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            logs.push(note(&command, absent, true))
+        }
+        Err(err) => {
+            logs.push(note(&command, &err.to_string(), false));
+            return Err(format!("Could not remove {}: {err}", path.display()));
+        }
+    }
     Ok(())
 }
 

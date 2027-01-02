@@ -25,12 +25,12 @@ external daemon.
 - **Top-bar indicator** — icon-only status (connected, unauthorized, or
   disconnected) with submenus for safely ejecting NVMe drives or disconnecting
   GPUs without opening the window.
-- **Built-in diagnostics** — command log with exit statuses, stdout/stderr and
-  copy/clear actions.
+- **Built-in diagnostics** — command log with exit statuses, stdout/stderr,
+  errors-only filtering, summary copying, and copy/clear actions.
 - **Settings** — enable login startup (systemd user service, on by default),
-  optionally show internal devices on the Devices page, and optionally enable
-  deep sleep with an attached Thunderbolt eGPU by safely disconnecting it before
-  suspend.
+  optionally show internal devices on the Devices page, and optionally
+  disconnect an attached Thunderbolt eGPU before sleep (suspend, hibernate,
+  hybrid sleep, or suspend-then-hibernate).
 - **GNOME integration** — hides to the top bar on minimize/close and starts
   hidden at login when login startup is enabled.
 
@@ -89,30 +89,42 @@ GPU card includes a **Performance level** selector:
   link speed. The setting is not persisted across GPU removal/reconnect; the
   driver returns to its default on probe.
 
-### Deep sleep with eGPU attached
+### Disconnect eGPU before sleep
 
-Some Thunderbolt eGPU setups hang or leave a black panel after S3 resume when
-the GPU is still bound to `amdgpu` during suspend. **Settings → Sleep & eGPU →
-Deep sleep with eGPU attached** installs an opt-in root-owned systemd suspend
-hook:
+Some Thunderbolt eGPU setups hang or leave a black panel after S3 resume or
+hibernate when the GPU is still bound to `amdgpu` during sleep.
+**Settings → Sleep & eGPU → Disconnect eGPU before sleep** installs an opt-in
+root-owned sleep hook:
 
 - `/usr/local/libexec/thunderman-sleep-helper` — root-owned copy of the
   Thunderman binary.
-- `/etc/systemd/system/systemd-suspend.service.d/50-thunderman-egpu.conf` —
-  adds `ExecStartPre=/usr/local/libexec/thunderman-sleep-helper --sleep-prepare`.
+- `/etc/systemd/system/systemd-{suspend,hibernate,hybrid-sleep,suspend-then-hibernate}.service.d/50-thunderman-egpu.conf`
+  — adds `ExecStartPre=/usr/local/libexec/thunderman-sleep-helper --sleep-prepare`
+  to each sleep service.
+- `/etc/systemd/system-sleep/50-thunderman-egpu` — handles the later hibernate
+  stage of suspend-then-hibernate after the system briefly resumes.
 
-Immediately before suspend, `--sleep-prepare` discovers any Thunderbolt-attached
-GPU and runs the same safe-disconnect checks used by **Safely disconnect GPU**.
-On success it removes the GPU PCI functions; the Thunderbolt controller remains
-authorized, so it re-enumerates and reprobes the eGPU automatically on resume. If
-the GPU still has a display connected or is in use, the helper exits non-zero;
-because it is `ExecStartPre`, the suspend is refused instead of risking a hang.
+Immediately before suspend, hibernate, hybrid sleep, or the initial suspend
+stage of suspend-then-hibernate, `--sleep-prepare` discovers any
+Thunderbolt-attached GPU and runs the same safe-disconnect checks used by
+**Safely disconnect GPU**. On success it removes the GPU PCI functions; the
+Thunderbolt controller remains authorized, so it re-enumerates and reprobes the
+eGPU automatically on resume. If the GPU still has a display connected or is in
+use, the helper exits non-zero; because it is `ExecStartPre`, the direct sleep
+action is refused instead of risking a hang. For suspend-then-hibernate, the
+systemd-sleep hook runs again before the later hibernate stage to disconnect a
+GPU that re-enumerated after the suspend stage; systemd ignores system-sleep
+hook failures, so that second-stage check is best-effort. The initial suspend
+is still protected by `ExecStartPre`.
+
 The refusal reason is recorded in `/run/thunderman-sleep-error` and shown in
-Thunderman as a banner/toast until the next successful suspend or hook toggle.
+Thunderman as a banner/toast until the next successful sleep check or hook
+toggle.
 
 Toggling the switch requires one `pkexec` authentication to install/update or
-remove the root-owned helper and drop-in, and runs `systemctl daemon-reload`.
-Toggling it off and back on refreshes the helper copy after updating Thunderman.
+remove the root-owned helper, drop-ins, and hook, and runs
+`systemctl daemon-reload`. Toggling it off and back on refreshes the helper copy
+after updating Thunderman.
 
 ### Top-bar indicator
 
@@ -189,7 +201,7 @@ Runtime packages provide `boltctl`, `fuser`, `umount`, `swapoff`, `sync`,
 ```bash
 git clone <your-fork-or-repo-url> thunderman
 cd thunderman
-cargo build --release
+make build        # or: cargo build --release
 ```
 
 The binary is `target/release/thunderman`.
@@ -197,7 +209,7 @@ The binary is `target/release/thunderman`.
 Run tests:
 
 ```bash
-cargo test
+make test         # or: cargo test
 ```
 
 ## Install
@@ -205,30 +217,28 @@ cargo test
 ### User-local install (recommended)
 
 ```bash
-install -Dm755 target/release/thunderman ~/.local/bin/thunderman
-install -Dm644 dist/icons/com.local.thunderman.svg \
-  ~/.local/share/icons/hicolor/scalable/apps/com.local.thunderman.svg
-gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
-mkdir -p ~/.local/share/applications
-sed "s|^Exec=.*|Exec=$HOME/.local/bin/thunderman|" \
-  dist/com.local.thunderman.desktop > ~/.local/share/applications/com.local.thunderman.desktop
-update-desktop-database ~/.local/share/applications 2>/dev/null || true
+make install
 ```
+
+This builds the release binary and installs the binary to `~/.local/bin`,
+the icon to `~/.local/share/icons/hicolor`, and the launcher to
+`~/.local/share/applications`, refreshing the icon and desktop caches.
 
 Launch **Thunderman** from the GNOME application grid. On first launch it will
 enable the systemd user login service automatically.
 
+Remove the user-local install with `make uninstall`.
+
 ### System-wide install
 
 ```bash
-sudo install -Dm755 target/release/thunderman /usr/local/bin/thunderman
-sudo install -Dm644 dist/icons/com.local.thunderman.svg \
-  /usr/share/icons/hicolor/scalable/apps/com.local.thunderman.svg
-sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
-install -Dm644 dist/com.local.thunderman.desktop \
-  ~/.local/share/applications/com.local.thunderman.desktop
-update-desktop-database ~/.local/share/applications 2>/dev/null || true
+make build
+sudo make install-system
 ```
+
+This installs to `/usr/local/bin/thunderman`, `/usr/share/icons/hicolor`, and
+`/usr/share/applications`. Override `PREFIX`, `DATADIR`, or `DESTDIR` if needed.
+Remove the system-wide install with `sudo make uninstall-system`.
 
 ## Usage
 
@@ -238,8 +248,8 @@ update-desktop-database ~/.local/share/applications 2>/dev/null || true
   card, confirm the listed actions, and follow the result message.
 - Use the top-bar indicator for quick access from anywhere on the desktop.
 - Use **Settings** to toggle login startup, reveal internal devices, or enable
-  deep sleep with an eGPU attached (safely disconnecting it before suspend so it
-  restores on wake).
+  **Disconnect eGPU before sleep** (safely disconnecting it before suspend or
+  hibernate so it restores on wake).
 - Use **Logs & Diagnostics** to inspect commands run by the privileged helper.
 
 ## Files and interfaces
@@ -262,10 +272,12 @@ Writes made through the privileged `pkexec` helper:
 - `boltctl forget <uuid>`
 - `/usr/local/libexec/thunderman-sleep-helper` (optional root-owned sleep
   helper copy)
-- `/etc/systemd/system/systemd-suspend.service.d/50-thunderman-egpu.conf`
-  (optional deep-sleep pre-suspend disconnect hook)
-- `/run/thunderman-sleep-error` (last pre-suspend refusal reason, cleared on a
-  successful suspend or hook toggle)
+- `/etc/systemd/system/systemd-{suspend,hibernate,hybrid-sleep,suspend-then-hibernate}.service.d/50-thunderman-egpu.conf`
+  (optional pre-sleep disconnect drop-ins)
+- `/etc/systemd/system-sleep/50-thunderman-egpu` (optional hibernate-stage hook
+  for suspend-then-hibernate)
+- `/run/thunderman-sleep-error` (last pre-sleep refusal reason, cleared on a
+  successful sleep check or hook toggle)
 
 User files:
 
@@ -279,13 +291,13 @@ User files:
 
 - The GUI runs as your user; read-only polling never prompts for a password.
 - Each mutating operation (safe eject/disconnect, authorization changes, GPU
-  performance level, forget, automatic suspend hook installation) prompts once
-  through `pkexec` and runs the same binary in `--helper` mode with a JSON
-  request over stdin.
-- The automatic suspend hook invokes only the root-owned copy at
-  `/usr/local/libexec/thunderman-sleep-helper` via a root-owned systemd
-  drop-in, and the helper performs safe-disconnect checks before removing GPU
-  PCI functions.
+  performance level, forget, sleep hook installation) prompts once through
+  `pkexec` and runs the same binary in `--helper` mode with a JSON request over
+  stdin.
+- The sleep hooks invoke only the root-owned copy at
+  `/usr/local/libexec/thunderman-sleep-helper` via root-owned systemd drop-ins
+  and a system-sleep hook, and the helper performs safe-disconnect checks
+  before removing GPU PCI functions.
 - The helper re-discovers block devices, mountpoints, holders, and process
   users from the kernel instead of trusting UI state.
 - Safe eject/disconnect refuses internal or non-Thunderbolt PCI devices and
@@ -311,18 +323,19 @@ User files:
   block device and retry. Lazy/forced unmount is intentionally not used.
 - **pkexec cancelled**: the operation aborts and the reason is shown in the
   status line; read-only polling continues.
-- **Deep sleep fails or black-screens with an eGPU attached**: enable
-  **Settings → Sleep & eGPU → Deep sleep with eGPU attached** and keep
+- **Sleep fails or black-screens with an eGPU attached**: enable
+  **Settings → Sleep & eGPU → Disconnect eGPU before sleep** and keep
   Thunderman installed. If you use a narrow display setup where lid close is
   already ignored by logind, the system's built-in docked behavior still
   applies.
-- **Suspend is refused with an eGPU attached**: the pre-suspend hook could not
+- **Sleep is refused with an eGPU attached**: the pre-sleep hook could not
   safely disconnect the GPU (display cable still attached or a process is using
   the GPU). Thunderman shows the refusal reason in a banner/toast. Disconnect
   the display or close GPU apps and retry; you can also temporarily disable
-  **Settings → Sleep & eGPU → Deep sleep with eGPU attached**. This hook only
-  affects lid-close/deep suspend; GNOME's separate **Automatic Suspend** idle
-  timeout can still suspend the system.
+  **Settings → Sleep & eGPU → Disconnect eGPU before sleep**. The hook applies
+  to every systemd suspend/hibernate operation, including lid close and GNOME's
+  **Automatic Suspend**. For suspend-then-hibernate, the hibernate-stage check
+  is best-effort because systemd ignores system-sleep hook failures.
 - **Thunderbolt device not reappearing after suspend/resume**: reset the
   Thunderbolt controller with a reboot if the kernel reports a runtime-PM error
   for the NHI device.
@@ -338,8 +351,9 @@ src/privileged.rs  pkexec helper protocol and safe eject/disconnect logic
 src/tray.rs        StatusNotifierItem top-bar indicator and menu
 src/settings.rs    User settings persistence
 src/startup.rs     systemd user unit / XDG autostart management
-src/sleep_hook.rs  Pre-suspend eGPU disconnect hook paths and state detection
+src/sleep_hook.rs  Pre-sleep eGPU disconnect hook paths and state detection
 src/exec.rs        Command execution, timeouts, and logging
+Makefile           Build, test, install, and uninstall targets
 dist/com.local.thunderman.desktop    Desktop launcher entry
 dist/icons/                          Application icon SVG
 ```

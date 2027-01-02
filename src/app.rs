@@ -937,9 +937,9 @@ impl SimpleComponent for AppModel {
                 self.dispatch(
                     Action::SetSleepHook { enabled },
                     if enabled {
-                        "Installing deep sleep eGPU hook (pkexec)…"
+                        "Installing sleep eGPU hook (pkexec)…"
                     } else {
-                        "Removing deep sleep eGPU hook (pkexec)…"
+                        "Removing sleep eGPU hook (pkexec)…"
                     },
                 );
             }
@@ -988,14 +988,14 @@ impl SimpleComponent for AppModel {
         widgets
             .auto_disconnect_switch
             .set_subtitle(if auto_disconnect_installed {
-                "Installed · safely disconnects the eGPU before suspend and restores it on wake."
+                "Installed · safely disconnects the eGPU before suspend or hibernate and restores it on wake."
             } else {
-                "Off · installs a system hook so deep sleep works with the eGPU connected."
+                "Off · installs a system hook so suspend and hibernate work with the eGPU connected."
             });
         widgets
             .sleep_hook_details
             .set_subtitle(if auto_disconnect_installed {
-                "Installed · turn the switch off to remove the helper and drop-in"
+                "Installed · turn the switch off to remove the helper, drop-ins, and hook"
             } else {
                 "Not installed · requires administrator authentication"
             });
@@ -1024,7 +1024,7 @@ impl SimpleComponent for AppModel {
         if *widgets.sleep_error_sig.borrow() != sleep_error_sig {
             *widgets.sleep_error_sig.borrow_mut() = sleep_error_sig;
             if let Some((_, message)) = sleep_error {
-                let title = format!("Suspend refused: {message}");
+                let title = format!("Sleep refused: {message}");
                 let toast = adw::Toast::new(&title);
                 toast.set_timeout(8);
                 widgets.toast_overlay.add_toast(toast);
@@ -1335,9 +1335,9 @@ fn build_settings_page(
     let sleep_group = group("Sleep & eGPU");
     let auto_disconnect_switch = adw::SwitchRow::new();
     auto_disconnect_switch.set_use_markup(false);
-    auto_disconnect_switch.set_title("Deep sleep with eGPU attached");
+    auto_disconnect_switch.set_title("Disconnect eGPU before sleep");
     auto_disconnect_switch.set_subtitle(
-        "Off · installs a system hook so deep sleep works with the eGPU connected.",
+        "Off · installs a system hook so suspend and hibernate work with the eGPU connected.",
     );
     {
         let sender = sender.clone();
@@ -1351,19 +1351,23 @@ fn build_settings_page(
     sleep_group.add(&auto_disconnect_switch);
     let sleep_hook_details = adw::ExpanderRow::new();
     sleep_hook_details.set_use_markup(false);
-    sleep_hook_details.set_title("Deep sleep hook details");
+    sleep_hook_details.set_title("Sleep hook details");
     sleep_hook_details.set_subtitle("Not installed · requires administrator authentication");
     sleep_hook_details.add_row(&settings_details_row(
         "Root helper",
         "/usr/local/libexec/thunderman-sleep-helper",
     ));
     sleep_hook_details.add_row(&settings_details_row(
-        "Systemd drop-in",
-        "/etc/systemd/system/systemd-suspend.service.d/50-thunderman-egpu.conf",
+        "Systemd drop-ins",
+        "/etc/systemd/system/systemd-{suspend,hibernate,hybrid-sleep,suspend-then-hibernate}.service.d/50-thunderman-egpu.conf",
+    ));
+    sleep_hook_details.add_row(&settings_details_row(
+        "Hibernate phase",
+        "/etc/systemd/system-sleep/50-thunderman-egpu · handles the later hibernate stage of suspend-then-hibernate",
     ));
     sleep_hook_details.add_row(&settings_details_row(
         "Behavior",
-        "Safely disconnects the eGPU before deep sleep; Thunderbolt re-enumerates it on resume. Suspend is refused if the GPU is busy or a display is attached.",
+        "Safely disconnects the eGPU before suspend or hibernate; Thunderbolt re-enumerates it on resume. Direct sleep actions are refused if the GPU is busy or a display is attached.",
     ));
     sleep_group.add(&sleep_hook_details);
     page.append(&sleep_group);
