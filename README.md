@@ -256,8 +256,8 @@ Read-only sources:
 
 - `/sys/bus/thunderbolt/devices`
 - `/sys/bus/pci/devices`
-- `/sys/class/block`, `/sys/class/nvme`, `/sys/dev/block`
-- `/proc/self/mountinfo`, `/proc/swaps`
+- `/sys/class/block`, `/sys/class/nvme`, `/sys/class/drm`, `/sys/dev/block`
+- `/proc/self/mountinfo`, `/proc/swaps`, `/proc/<pid>/fd`
 - `/run/udev/data`
 - `boltctl list`
 
@@ -288,10 +288,10 @@ User files:
   performance level, forget, automatic suspend hook installation) prompts once
   through `pkexec` and runs the same binary in `--helper` mode with a JSON
   request over stdin.
-- The automatic suspend hook executes only the root-owned copy at
-  `/usr/local/libexec/thunderman-sleep-helper`; its systemd drop-in is also
-  root-owned and performs safe-disconnect checks before removing GPU PCI
-  functions.
+- The automatic suspend hook invokes only the root-owned copy at
+  `/usr/local/libexec/thunderman-sleep-helper` via a root-owned systemd
+  drop-in, and the helper performs safe-disconnect checks before removing GPU
+  PCI functions.
 - The conditional eGPU lid-suspend pause uses only an unprivileged per-session
   `systemd-inhibit` lock held while Thunderman sees a Thunderbolt GPU.
 - The helper re-discovers block devices, mountpoints, holders, and process
@@ -347,7 +347,8 @@ src/startup.rs     systemd user unit / XDG autostart management
 src/inhibit.rs     Conditional logind lid-switch inhibitor for eGPUs
 src/sleep_hook.rs  Pre-suspend eGPU disconnect hook paths and state detection
 src/exec.rs        Command execution, timeouts, and logging
-dist/icons/        Application icon and desktop launcher assets
+dist/thunderman.desktop    Desktop launcher entry
+dist/icons/                Application icon SVG
 ```
 
 ## License
