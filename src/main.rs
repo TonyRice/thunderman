@@ -6,6 +6,7 @@ mod sleep_hook;
 mod startup;
 mod sysfs;
 mod tray;
+mod ui;
 
 use app::AppModel;
 use relm4::RelmApp;

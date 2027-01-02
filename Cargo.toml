@@ -1,6 +1,6 @@
 [package]
 name = "thunderman"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Native GNOME app for managing Thunderbolt/USB4 devices and safely ejecting external NVMe drives and GPUs"
 license = "MIT"

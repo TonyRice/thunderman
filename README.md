@@ -9,6 +9,14 @@ Built with **Rust, Relm4, GTK4, and libadwaita**, Thunderman follows your GNOME
 theme, dark mode, fonts, and accessibility settings without a webview or
 external daemon.
 
+## Screenshots
+
+![Thunderman Devices page](docs/screenshots/devices.png)
+
+| Settings | Logs & Diagnostics |
+| --- | --- |
+| ![Thunderman Settings](docs/screenshots/settings.png) | ![Thunderman Logs & Diagnostics](docs/screenshots/diagnostics.png) |
+
 ## Features
 
 - **Safe NVMe ejection** — unmount filesystems, disable swap on the target
@@ -345,18 +353,28 @@ User files:
 Project layout:
 
 ```text
-src/app.rs         Relm4/GTK4/libadwaita UI and worker coordination
-src/sysfs.rs       Thunderbolt, PCIe, NVMe, block, DRM, and mount discovery
-src/privileged.rs  pkexec helper protocol and safe eject/disconnect logic
-src/tray.rs        StatusNotifierItem top-bar indicator and menu
-src/settings.rs    User settings persistence
-src/startup.rs     systemd user unit / XDG autostart management
-src/sleep_hook.rs  Pre-sleep eGPU disconnect hook paths and state detection
-src/exec.rs        Command execution, timeouts, and logging
-Makefile           Build, test, install, and uninstall targets
+src/app.rs              Relm4 app model, component, and background worker
+src/ui/devices.rs       Devices page and device card builders
+src/ui/settings.rs      Settings page
+src/ui/diagnostics.rs   Logs & Diagnostics page
+src/ui/widgets.rs       Shared GTK/libadwaita widgets and formatting helpers
+src/sysfs.rs            Thunderbolt, PCIe, NVMe, block, DRM, and mount discovery
+src/privileged.rs       pkexec helper protocol and safe eject/disconnect logic
+src/tray.rs             StatusNotifierItem top-bar indicator and menu
+src/settings.rs         User settings persistence
+src/startup.rs          systemd user unit / XDG autostart management
+src/sleep_hook.rs       Pre-sleep eGPU disconnect hook paths and state detection
+src/exec.rs             Command execution, timeouts, and logging
+Makefile                Build, test, install, and uninstall targets
+CHANGELOG.md            Release notes
+docs/screenshots/       README screenshots
 dist/com.local.thunderman.desktop    Desktop launcher entry
 dist/icons/                          Application icon SVG
 ```
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## License
 
