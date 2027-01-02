@@ -10,6 +10,7 @@ use crate::tray::{self, ThunderTray, TrayStatus};
 use relm4::adw;
 use relm4::adw::prelude::*;
 use relm4::gtk;
+use relm4::gtk::gio::prelude::ActionMapExt;
 use relm4::prelude::*;
 
 use std::cell::{Cell, RefCell};
@@ -109,6 +110,7 @@ pub enum Msg {
     SleepHookToggled(bool),
     ShowWindow(Option<String>),
     HideToTray,
+    About,
     Quit,
 }
 
@@ -121,13 +123,17 @@ pub struct AppWidgets {
     pcie_sig: RefCell<String>,
     tb_box: gtk::Box,
     tb_sig: RefCell<String>,
-    empty_box: gtk::Box,
+    summary_row: adw::ActionRow,
+    empty_state: adw::StatusPage,
     autostart_switch: adw::SwitchRow,
     show_internal_switch: adw::SwitchRow,
     pause_lid_switch: adw::SwitchRow,
     auto_disconnect_switch: adw::SwitchRow,
+    sleep_hook_details: adw::ExpanderRow,
     syncing: Rc<Cell<bool>>,
-    status_label: gtk::Label,
+    toast_overlay: adw::ToastOverlay,
+    error_banner: adw::Banner,
+    toast_sig: RefCell<Option<(String, bool)>>,
     refresh_button: gtk::Button,
     busy_spinner: gtk::Spinner,
     busy_label: gtk::Label,
@@ -228,6 +234,21 @@ impl AppModel {
         self.window.present();
     }
 
+    fn show_about(&self) {
+        let about = adw::AboutDialog::builder()
+            .application_icon("com.local.thunderman")
+            .application_name("Thunderman")
+            .developer_name("Tony Rice")
+            .version(env!("CARGO_PKG_VERSION"))
+            .comments("Manage Thunderbolt devices, safely eject NVMe storage, and control eGPUs.")
+            .website("https://github.com/TonyRice/thunderman")
+            .issue_url("https://github.com/TonyRice/thunderman/issues")
+            .license_type(gtk::License::MitX11)
+            .developers(vec!["Tony Rice https://github.com/TonyRice"])
+            .build();
+        about.present(Some(&self.window));
+    }
+
     fn append_logs(&mut self, results: Vec<CmdResult>) {
         self.logs
             .extend(results.into_iter().map(LogItem::from_result));
@@ -254,14 +275,15 @@ impl AppModel {
     fn log_text(&self) -> String {
         let mut text = String::new();
         for item in &self.logs {
-            let state = if item.ok { "ok" } else { "FAILED" };
+            let state = if item.ok { "✓ ok" } else { "✕ failed" };
             text.push_str(&format!(
-                "[{}] $ {}  [{}; {}; {} ms]\n",
-                item.time, item.command, state, item.status, item.duration_ms
+                "{}  {}  {}  {} ms\n",
+                item.time, state, item.status, item.duration_ms
             ));
+            text.push_str(&format!("  $ {}\n", item.command));
             if !item.detail.is_empty() {
                 for line in item.detail.lines() {
-                    text.push_str("  ");
+                    text.push_str("    ");
                     text.push_str(line);
                     text.push('\n');
                 }
@@ -548,15 +570,16 @@ impl SimpleComponent for AppModel {
                 }
             }
         }
-        let (devices_page, nvme_box, pcie_box, tb_box, domain_box, empty_box) =
+        let (devices_page, summary_row, nvme_box, pcie_box, tb_box, empty_state) =
             build_devices_page();
-        let (
-            settings_page,
+        let SettingsParts {
+            page: settings_page,
             autostart_switch,
             show_internal_switch,
             pause_lid_switch,
             auto_disconnect_switch,
-        ) = build_settings_page(&sender, &syncing);
+            sleep_hook_details,
+        } = build_settings_page(&sender, &syncing);
         let (diagnostics_page, diag) = build_diagnostics_page(&sender);
 
         let stack = adw::ViewStack::new();
@@ -601,29 +624,49 @@ impl SimpleComponent for AppModel {
         busy_label.add_css_class("caption");
         busy_label.add_css_class("dim-label");
         busy_label.set_visible(false);
+        let menu = gtk::gio::Menu::new();
+        menu.append(Some("About Thunderman"), Some("win.about"));
+        menu.append(Some("Quit Thunderman"), Some("win.quit"));
+        let menu_button = gtk::MenuButton::new();
+        menu_button.set_icon_name("open-menu-symbolic");
+        menu_button.set_tooltip_text(Some("Main menu"));
+        menu_button.set_menu_model(Some(&menu));
+        let about_action = gtk::gio::SimpleAction::new("about", None);
+        {
+            let sender = sender.clone();
+            about_action.connect_activate(move |_, _| sender.input(Msg::About));
+        }
+        root.add_action(&about_action);
+        let quit_action = gtk::gio::SimpleAction::new("quit", None);
+        {
+            let sender = sender.clone();
+            quit_action.connect_activate(move |_, _| sender.input(Msg::Quit));
+        }
+        root.add_action(&quit_action);
+
         let header_end = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         header_end.append(&busy_label);
         header_end.append(&busy_spinner);
         header_end.append(&refresh_button);
+        header_end.append(&menu_button);
         header.pack_end(&header_end);
 
-        let status_label = gtk::Label::new(None);
-        status_label.set_wrap(true);
-        status_label.set_xalign(0.0);
-        status_label.set_visible(false);
-        status_label.set_margin_start(18);
-        status_label.set_margin_end(18);
-        status_label.set_margin_top(6);
-        status_label.set_margin_bottom(6);
+        let error_banner = adw::Banner::new("");
+        error_banner.set_revealed(false);
+        error_banner.set_use_markup(false);
+        error_banner.set_button_label(Some("Dismiss"));
+        error_banner.connect_button_clicked(|banner| banner.set_revealed(false));
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        content.append(&status_label);
+        content.append(&error_banner);
         content.append(&stack);
 
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
         toolbar.set_content(Some(&content));
-        root.set_content(Some(&toolbar));
+        let toast_overlay = adw::ToastOverlay::new();
+        toast_overlay.set_child(Some(&toolbar));
+        root.set_content(Some(&toast_overlay));
 
         {
             let sender = sender.clone();
@@ -702,25 +745,29 @@ impl SimpleComponent for AppModel {
         let widgets = AppWidgets {
             nvme_box,
             nvme_sig: RefCell::new(String::new()),
-            domain_box,
             domain_sig: RefCell::new(String::new()),
             pcie_box,
             pcie_sig: RefCell::new(String::new()),
             tb_box,
             tb_sig: RefCell::new(String::new()),
-            empty_box,
+            summary_row,
+            empty_state,
             autostart_switch,
             show_internal_switch,
             pause_lid_switch,
             auto_disconnect_switch,
+            sleep_hook_details,
             syncing,
-            status_label,
+            toast_overlay,
+            error_banner,
+            toast_sig: RefCell::new(None),
             refresh_button,
             busy_spinner,
             busy_label,
             diag_storage_row: diag.storage_row,
             diag_tb_row: diag.tb_row,
             diag_tools_row: diag.tools_row,
+            domain_box: diag.domain_box,
             log_view: diag.log_view,
             log_buffer: diag.log_buffer,
         };
@@ -956,6 +1003,7 @@ impl SimpleComponent for AppModel {
                     self.window.minimize();
                 }
             }
+            Msg::About => self.show_about(),
             Msg::Quit => {
                 if let Some(handle) = self.tray_handle.take() {
                     handle.shutdown().wait();
@@ -989,13 +1037,13 @@ impl SimpleComponent for AppModel {
             .iter()
             .any(|device| device.tb_attached);
         let lid_subtitle = if !self.settings.pause_lid_suspend_with_egpu {
-            "Disabled: lid close uses the system default even with an eGPU attached."
+            "Disabled · lid close uses the system default."
         } else if tb_gpu_attached && self.lid_inhibitor.is_held() {
-            "Active: lid-close suspend is inhibited while this Thunderbolt eGPU is attached."
+            "Active · lid close is inhibited while this eGPU is attached."
         } else if tb_gpu_attached {
-            "Inhibitor unavailable — check the status message for details."
+            "Inhibitor unavailable · check the status message."
         } else {
-            "Armed: normal lid-close behavior applies until a Thunderbolt eGPU is attached."
+            "Armed · normal lid behavior until a Thunderbolt eGPU is attached."
         };
         widgets.pause_lid_switch.set_subtitle(lid_subtitle);
         let auto_disconnect_installed = sleep_hook::is_installed();
@@ -1007,9 +1055,16 @@ impl SimpleComponent for AppModel {
         widgets
             .auto_disconnect_switch
             .set_subtitle(if auto_disconnect_installed {
-                "Installed: the eGPU is safely disconnected before suspend and re-enumerated by Thunderbolt on resume. Suspend is refused if it cannot be disconnected safely."
+                "Installed · safely disconnects the eGPU before suspend and restores it on wake."
             } else {
-                "Off: installs a root-owned systemd suspend hook via pkexec so deep sleep works with the eGPU connected."
+                "Off · installs a system hook so deep sleep works with the eGPU connected."
+            });
+        widgets
+            .sleep_hook_details
+            .set_subtitle(if auto_disconnect_installed {
+                "Installed · turn the switch off to remove the helper and drop-in"
+            } else {
+                "Not installed · requires administrator authentication"
             });
         widgets.auto_disconnect_switch.set_sensitive(!self.busy);
         widgets.syncing.set(false);
@@ -1019,16 +1074,17 @@ impl SimpleComponent for AppModel {
         widgets.busy_label.set_visible(self.busy);
         widgets.busy_label.set_text(&self.busy_label);
 
-        if let Some((message, error)) = &self.status {
-            widgets.status_label.set_text(message);
-            widgets.status_label.set_visible(true);
-            widgets.status_label.set_css_classes(if *error {
-                &["caption", "error"]
+        if *widgets.toast_sig.borrow() != self.status {
+            *widgets.toast_sig.borrow_mut() = self.status.clone();
+            if let Some((message, error)) = &self.status {
+                let toast = adw::Toast::new(message);
+                toast.set_timeout(if *error { 8 } else { 4 });
+                widgets.toast_overlay.add_toast(toast);
+                widgets.error_banner.set_title(message);
+                widgets.error_banner.set_revealed(*error);
             } else {
-                &["caption", "success"]
-            });
-        } else {
-            widgets.status_label.set_visible(false);
+                widgets.error_banner.set_revealed(false);
+            }
         }
 
         let nvme_summary = self
@@ -1131,10 +1187,38 @@ impl SimpleComponent for AppModel {
 
         let show_empty =
             visible_nvme.is_empty() && visible_pcie.is_empty() && self.snapshot.tb_devices.is_empty();
-        widgets.empty_box.set_visible(show_empty);
+        widgets.empty_state.set_visible(show_empty);
         widgets.nvme_box.set_visible(!visible_nvme.is_empty());
         widgets.pcie_box.set_visible(!visible_pcie.is_empty());
         widgets.tb_box.set_visible(!self.snapshot.tb_devices.is_empty());
+
+        let summary_subtitle = if show_empty {
+            "No Thunderbolt devices detected".to_owned()
+        } else {
+            let mut parts = Vec::new();
+            if !self.snapshot.tb_devices.is_empty() {
+                parts.push(format!(
+                    "{} Thunderbolt device{}",
+                    self.snapshot.tb_devices.len(),
+                    if self.snapshot.tb_devices.len() == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ));
+            }
+            if !visible_nvme.is_empty() {
+                parts.push(format!("{} NVMe storage", visible_nvme.len()));
+            }
+            if !visible_pcie.is_empty() {
+                parts.push(format!("{} GPU/display", visible_pcie.len()));
+            }
+            if hidden_nvme + hidden_gpu > 0 && !self.settings.show_internal_devices {
+                parts.push(format!("{} internal hidden", hidden_nvme + hidden_gpu));
+            }
+            parts.join(" · ")
+        };
+        widgets.summary_row.set_subtitle(&summary_subtitle);
 
         let nvme_sig = format!("{}|{:?}", self.busy, visible_nvme);
         if *widgets.nvme_sig.borrow() != nvme_sig {
@@ -1180,89 +1264,90 @@ struct DiagnosticsParts {
     storage_row: adw::ActionRow,
     tb_row: adw::ActionRow,
     tools_row: adw::ActionRow,
+    domain_box: gtk::Box,
     log_view: gtk::TextView,
     log_buffer: gtk::TextBuffer,
 }
 
 fn build_devices_page() -> (
     gtk::ScrolledWindow,
+    adw::ActionRow,
     gtk::Box,
     gtk::Box,
     gtk::Box,
-    gtk::Box,
-    gtk::Box,
+    adw::StatusPage,
 ) {
     let page = page_box();
-    let intro = group("Thunderbolt devices");
-    let row = action_row("Thunderbolt & USB4 only");
-    row.set_subtitle(
-        "Only Thunderbolt-attached NVMe storage, GPUs, and USB4 peripherals are shown by default. Internal NVMe drives and GPUs can be revealed in Settings.",
-    );
-    intro.add(&row);
-    page.append(&intro);
 
-    let empty_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
-    let empty_group = group("No Thunderbolt devices attached");
-    let empty_row = action_row("Connect a Thunderbolt NVMe enclosure, eGPU, or USB4 device");
-    empty_row.set_subtitle(
-        "Items update automatically when a device is plugged in. Internal drives and GPUs are intentionally hidden.",
-    );
-    empty_group.add(&empty_row);
-    empty_box.append(&empty_group);
-    empty_box.set_visible(false);
-    page.append(&empty_box);
+    let overview_group = group("Overview");
+    let summary_row = action_row("Connected devices");
+    let summary_icon = gtk::Image::from_icon_name("thunderbolt-symbolic");
+    summary_row.add_prefix(&summary_icon);
+    summary_row.set_subtitle("Scanning for Thunderbolt devices…");
+    overview_group.add(&summary_row);
+    page.append(&overview_group);
 
-    let nvme_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    let empty_state = adw::StatusPage::new();
+    empty_state.set_icon_name(Some("thunderbolt-acquiring-symbolic"));
+    empty_state.set_title("No Thunderbolt devices");
+    empty_state.set_description(Some(
+        "Connect a Thunderbolt NVMe enclosure, eGPU, or USB4 peripheral. Devices appear here automatically.",
+    ));
+    empty_state.set_hexpand(true);
+    empty_state.set_margin_top(24);
+    empty_state.set_margin_bottom(24);
+    empty_state.set_visible(false);
+    page.append(&empty_state);
+
+    let nvme_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
     nvme_box.set_hexpand(true);
     nvme_box.set_visible(false);
     page.append(&nvme_box);
-    let pcie_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    let pcie_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
     pcie_box.set_hexpand(true);
     pcie_box.set_visible(false);
     page.append(&pcie_box);
-    let tb_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    let tb_box = gtk::Box::new(gtk::Orientation::Vertical, 12);
     tb_box.set_hexpand(true);
     tb_box.set_visible(false);
     page.append(&tb_box);
-    let domain_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
-    domain_box.set_hexpand(true);
-    page.append(&domain_box);
     (
         scroll_page(&page),
+        summary_row,
         nvme_box,
         pcie_box,
         tb_box,
-        domain_box,
-        empty_box,
+        empty_state,
     )
+}
+
+struct SettingsParts {
+    page: gtk::ScrolledWindow,
+    autostart_switch: adw::SwitchRow,
+    show_internal_switch: adw::SwitchRow,
+    pause_lid_switch: adw::SwitchRow,
+    auto_disconnect_switch: adw::SwitchRow,
+    sleep_hook_details: adw::ExpanderRow,
+}
+
+fn settings_details_row(title: &str, subtitle: &str) -> adw::ActionRow {
+    let row = action_row(title);
+    row.set_subtitle(subtitle);
+    row
 }
 
 fn build_settings_page(
     sender: &ComponentSender<AppModel>,
     syncing: &Rc<Cell<bool>>,
-) -> (
-    gtk::ScrolledWindow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-    adw::SwitchRow,
-) {
+) -> SettingsParts {
     let page = page_box();
-
-    let intro = group("Settings");
-    let note = action_row("Preferences");
-    note.set_subtitle(
-        "Changes apply immediately and are saved in ~/.config/thunderman/settings.json.",
-    );
-    intro.add(&note);
-    page.append(&intro);
 
     let startup_group = group("Startup");
     let autostart_switch = adw::SwitchRow::new();
     autostart_switch.set_use_markup(false);
     autostart_switch.set_title("Start Thunderman at login");
     autostart_switch.set_subtitle(&format!(
-        "Starts hidden in the top bar via {}",
+        "Starts hidden in the top bar via {}.",
         startup::backend_label()
     ));
     {
@@ -1275,12 +1360,23 @@ fn build_settings_page(
         });
     }
     startup_group.add(&autostart_switch);
-    let service_row = action_row("Login startup service");
-    service_row.set_subtitle(&format!(
-        "Active backend: {}. systemd unit: ~/.config/systemd/user/thunderman.service · manage with systemctl --user status|enable|disable thunderman.service",
-        startup::backend_label()
+    let startup_details = adw::ExpanderRow::new();
+    startup_details.set_use_markup(false);
+    startup_details.set_title("Login startup details");
+    startup_details.set_subtitle("Service files and terminal controls");
+    startup_details.add_row(&settings_details_row(
+        "Active backend",
+        startup::backend_label(),
     ));
-    startup_group.add(&service_row);
+    startup_details.add_row(&settings_details_row(
+        "Managed files",
+        "~/.config/systemd/user/thunderman.service · ~/.config/autostart/thunderman.desktop",
+    ));
+    startup_details.add_row(&settings_details_row(
+        "Terminal",
+        "systemctl --user status|enable|disable thunderman.service",
+    ));
+    startup_group.add(&startup_details);
     page.append(&startup_group);
 
     let devices_group = group("Devices");
@@ -1288,7 +1384,7 @@ fn build_settings_page(
     show_internal_switch.set_use_markup(false);
     show_internal_switch.set_title("Show internal devices");
     show_internal_switch.set_subtitle(
-        "Also list built-in NVMe drives and GPUs on the Devices page. Hidden by default.",
+        "Also show built-in NVMe drives and display controllers on the Devices page.",
     );
     {
         let sender = sender.clone();
@@ -1302,12 +1398,12 @@ fn build_settings_page(
     devices_group.add(&show_internal_switch);
     page.append(&devices_group);
 
-    let lid_group = group("Power and lid");
+    let sleep_group = group("Sleep & eGPU");
     let pause_lid_switch = adw::SwitchRow::new();
     pause_lid_switch.set_use_markup(false);
     pause_lid_switch.set_title("Pause lid suspend while eGPU is attached");
     pause_lid_switch.set_subtitle(
-        "Uses a temporary logind handle-lid-switch inhibitor only while a Thunderbolt GPU is present. No /etc files are changed; Thunderman must be running.",
+        "Uses a temporary user-level inhibitor while a Thunderbolt GPU is connected.",
     );
     {
         let sender = sender.clone();
@@ -1318,13 +1414,26 @@ fn build_settings_page(
             }
         });
     }
-    lid_group.add(&pause_lid_switch);
+    sleep_group.add(&pause_lid_switch);
+    let pause_details = adw::ExpanderRow::new();
+    pause_details.set_use_markup(false);
+    pause_details.set_title("How lid suspend pause works");
+    pause_details.set_subtitle("No root access or /etc changes required");
+    pause_details.add_row(&settings_details_row(
+        "Mechanism",
+        "Holds a logind handle-lid-switch inhibitor only while a Thunderbolt GPU is present.",
+    ));
+    pause_details.add_row(&settings_details_row(
+        "Requires",
+        "Thunderman running in the top bar (login startup enabled).",
+    ));
+    sleep_group.add(&pause_details);
 
     let auto_disconnect_switch = adw::SwitchRow::new();
     auto_disconnect_switch.set_use_markup(false);
     auto_disconnect_switch.set_title("Automatically disconnect eGPU before suspend");
     auto_disconnect_switch.set_subtitle(
-        "Off: installs a root-owned systemd suspend hook via pkexec so deep sleep works with the eGPU connected.",
+        "Off · installs a system hook so deep sleep works with the eGPU connected.",
     );
     {
         let sender = sender.clone();
@@ -1335,16 +1444,49 @@ fn build_settings_page(
             }
         });
     }
-    lid_group.add(&auto_disconnect_switch);
-    page.append(&lid_group);
+    sleep_group.add(&auto_disconnect_switch);
+    let sleep_hook_details = adw::ExpanderRow::new();
+    sleep_hook_details.set_use_markup(false);
+    sleep_hook_details.set_title("System hook details");
+    sleep_hook_details.set_subtitle("Not installed · requires administrator authentication");
+    sleep_hook_details.add_row(&settings_details_row(
+        "Root helper",
+        "/usr/local/libexec/thunderman-sleep-helper",
+    ));
+    sleep_hook_details.add_row(&settings_details_row(
+        "Systemd drop-in",
+        "/etc/systemd/system/systemd-suspend.service.d/50-thunderman-egpu.conf",
+    ));
+    sleep_hook_details.add_row(&settings_details_row(
+        "Behavior",
+        "Safely disconnects the eGPU before deep sleep; Thunderbolt re-enumerates it on resume. Suspend is refused if the GPU is busy or a display is attached.",
+    ));
+    sleep_group.add(&sleep_hook_details);
+    page.append(&sleep_group);
 
-    (
-        scroll_page(&page),
+    let about_group = group("About");
+    let about_row = action_row("Thunderman");
+    about_row.set_subtitle(&format!(
+        "Version {} · MIT License · github.com/TonyRice/thunderman",
+        env!("CARGO_PKG_VERSION")
+    ));
+    let about_button = gtk::Button::with_label("About");
+    {
+        let sender = sender.clone();
+        about_button.connect_clicked(move |_| sender.input(Msg::About));
+    }
+    about_row.add_suffix(&about_button);
+    about_group.add(&about_row);
+    page.append(&about_group);
+
+    SettingsParts {
+        page: scroll_page(&page),
         autostart_switch,
         show_internal_switch,
         pause_lid_switch,
         auto_disconnect_switch,
-    )
+        sleep_hook_details,
+    }
 }
 
 fn build_diagnostics_page(
@@ -1353,16 +1495,20 @@ fn build_diagnostics_page(
     let page = page_box();
 
     let system_group = group("System");
-    let storage_row = action_row("NVMe controllers (all)");
-    let tb_row = action_row("Thunderbolt topology");
-    let tools_row = action_row("Visibility & privileged helper");
+    let storage_row = action_row("NVMe controllers");
+    let tb_row = action_row("Thunderbolt summary");
+    let tools_row = action_row("Visibility & permissions");
     system_group.add(&storage_row);
     system_group.add(&tb_row);
     system_group.add(&tools_row);
     page.append(&system_group);
 
-    let log_group = group("Command log");
-    let log_actions = action_row("Privileged commands and manual refresh output");
+    let domain_box = gtk::Box::new(gtk::Orientation::Vertical, 18);
+    domain_box.set_hexpand(true);
+    page.append(&domain_box);
+
+    let log_group = group("Activity log");
+    let log_actions = action_row("Privileged commands and manual refreshes");
     let copy_button = gtk::Button::with_label("Copy all");
     let clear_button = gtk::Button::with_label("Clear");
     log_actions.add_suffix(&clear_button);
@@ -1405,6 +1551,7 @@ fn build_diagnostics_page(
             storage_row,
             tb_row,
             tools_row,
+            domain_box,
             log_view,
             log_buffer,
         },
@@ -1483,43 +1630,114 @@ fn rebuild_nvme_cards(
         return;
     }
 
+    container.append(&section_heading("NVMe storage", devices.len()));
     for device in devices {
         let card = group(&nvme_display_name(device));
         card.set_description(Some(&escape_markup(&format!(
             "{} · {} · {}",
-            device.controller,
+            if device.tb_attached {
+                "Thunderbolt storage"
+            } else {
+                "Internal storage"
+            },
             device.pci_bdf,
             format_size(device.size_bytes)
         ))));
+        let badge = status_badge(
+            if device.tb_attached {
+                "Thunderbolt"
+            } else {
+                "Internal"
+            },
+            if device.tb_attached {
+                "success"
+            } else {
+                "dim-label"
+            },
+        );
+        card.set_header_suffix(Some(&badge));
 
-        let status_row = action_row("Connection");
-        if device.tb_attached {
-            status_row.set_subtitle(&format!(
-                "Thunderbolt-attached behind root port {}{}",
-                device.tb_root_port.as_deref().unwrap_or("unknown"),
-                device
-                    .tb_domain
-                    .as_deref()
-                    .map(|domain| format!(" ({domain})"))
-                    .unwrap_or_default()
+        for block in &device.blocks {
+            let row = action_row(&format!(
+                "/dev/{} · {}",
+                block.name,
+                format_size(block.size_bytes)
             ));
-            let badge = gtk::Label::new(Some("Thunderbolt"));
-            badge.add_css_class("caption");
-            badge.add_css_class("success");
-            status_row.add_suffix(&badge);
-        } else {
-            status_row.set_subtitle(
-                "Internal or non-Thunderbolt NVMe — shown because Show internal devices is enabled.",
-            );
-            let badge = gtk::Label::new(Some("Internal"));
-            badge.add_css_class("caption");
-            badge.add_css_class("dim-label");
-            status_row.add_suffix(&badge);
+            let mut parts = Vec::new();
+            if !block.fstype.is_empty() {
+                parts.push(block.fstype.clone());
+            }
+            if !block.label.is_empty() {
+                parts.push(format!("label {}", block.label));
+            }
+            if block.is_swap {
+                parts.push("swap device".to_owned());
+            } else if !block.mountpoints.is_empty() {
+                parts.push(format!("mounted at {}", block.mountpoints.join(", ")));
+            } else {
+                parts.push("not mounted".to_owned());
+            }
+            let crypt = block
+                .dm_name
+                .as_ref()
+                .map(|_| sysfs::dm_is_crypt(&block.name))
+                .unwrap_or(false);
+            if let Some(dm_name) = &block.dm_name {
+                parts.push(format!(
+                    "{} {}",
+                    if crypt { "LUKS" } else { "device-mapper" },
+                    dm_name
+                ));
+            }
+            if !block.holders.is_empty() {
+                parts.push(format!("holders: {}", block.holders.join(", ")));
+            }
+            if !block.base {
+                parts.push("holder".to_owned());
+            }
+            row.set_subtitle(&parts.join(" · "));
+            let badge = if block.is_swap {
+                Some(("Swap", "warning"))
+            } else if crypt {
+                Some(("LUKS", "warning"))
+            } else if !block.mountpoints.is_empty() {
+                Some(("Mounted", "success"))
+            } else {
+                None
+            };
+            if let Some((text, class)) = badge {
+                let badge = status_badge(text, class);
+                row.add_suffix(&badge);
+            }
+            card.add(&row);
         }
-        card.add(&status_row);
 
+        let actions = action_row("Safe removal");
+        if device.tb_attached {
+            actions.set_subtitle(
+                "Unmounts filesystems, flushes caches, and removes the PCIe device.",
+            );
+            let eject_button = gtk::Button::with_label("Safely eject");
+            eject_button.add_css_class("suggested-action");
+            eject_button.set_sensitive(!busy);
+            let bdf = device.pci_bdf.clone();
+            let sender = sender.clone();
+            eject_button.connect_clicked(move |_| sender.input(Msg::EjectRequested(bdf.clone())));
+            actions.add_suffix(&eject_button);
+        } else {
+            actions.set_subtitle("Only available for Thunderbolt-attached NVMe devices.");
+        }
+        card.add(&actions);
+
+        let details = card_details_expander(
+            "Technical details",
+            "Controller, transport, and Thunderbolt path",
+        );
         let info_row = action_row("Controller");
-        let mut info = vec![];
+        let mut info = Vec::new();
+        if !device.controller.trim().is_empty() {
+            info.push(device.controller.trim().to_owned());
+        }
         if !device.serial.trim().is_empty() {
             info.push(format!("serial {}", device.serial.trim()));
         }
@@ -1532,6 +1750,15 @@ fn rebuild_nvme_cards(
         if !device.transport.trim().is_empty() {
             info.push(format!("transport {}", device.transport.trim()));
         }
+        if device.tb_attached {
+            info.push(format!(
+                "root port {}",
+                device.tb_root_port.as_deref().unwrap_or("unknown")
+            ));
+            if let Some(domain) = device.tb_domain.as_deref() {
+                info.push(format!("domain {domain}"));
+            }
+        }
         if !device.tb_connected_names.is_empty() {
             info.push(format!("via {}", device.tb_connected_names.join(", ")));
         }
@@ -1540,68 +1767,8 @@ fn rebuild_nvme_cards(
         } else {
             info.join(" · ")
         });
-        card.add(&info_row);
-
-        for block in &device.blocks {
-            let row = action_row(&format!(
-                "/dev/{}  ·  {}",
-                block.name,
-                format_size(block.size_bytes)
-            ));
-            let mut parts = Vec::new();
-            if !block.fstype.is_empty() {
-                parts.push(block.fstype.clone());
-            }
-            if !block.label.is_empty() {
-                parts.push(format!("label {}", block.label));
-            }
-            if block.is_swap {
-                parts.push("swap".to_owned());
-            } else if !block.mountpoints.is_empty() {
-                parts.push(format!("mounted at {}", block.mountpoints.join(", ")));
-            }
-            if let Some(dm_name) = &block.dm_name {
-                parts.push(format!(
-                    "device-mapper {} ({})",
-                    dm_name,
-                    if sysfs::dm_is_crypt(&block.name) {
-                        "LUKS/crypt"
-                    } else {
-                        "mapped device"
-                    }
-                ));
-            }
-            if !block.holders.is_empty() {
-                parts.push(format!("holders: {}", block.holders.join(", ")));
-            }
-            if !block.base {
-                parts.push("holder of controller".to_owned());
-            }
-            if parts.is_empty() {
-                parts.push("unmounted".to_owned());
-            }
-            row.set_subtitle(&parts.join(" · "));
-            card.add(&row);
-        }
-
-        let actions = action_row("Safe removal");
-        if device.tb_attached {
-            actions.set_subtitle(
-                "Unmounts all filesystems and swap, closes holders, checks open handles, flushes caches, then removes the PCIe device.",
-            );
-            let eject_button = gtk::Button::with_label("Safely eject");
-            eject_button.add_css_class("suggested-action");
-            eject_button.set_sensitive(!busy);
-            let bdf = device.pci_bdf.clone();
-            let sender = sender.clone();
-            eject_button.connect_clicked(move |_| sender.input(Msg::EjectRequested(bdf.clone())));
-            actions.add_suffix(&eject_button);
-        } else {
-            actions.set_subtitle(
-                "Internal NVMe — safe eject is only available for Thunderbolt-attached devices.",
-            );
-        }
-        card.add(&actions);
+        details.add_row(&info_row);
+        card.add(&details);
 
         container.append(&card);
     }
@@ -1620,70 +1787,38 @@ fn rebuild_pcie_displays(
         return;
     }
 
+    container.append(&section_heading("eGPUs & display controllers", devices.len()));
     for device in devices {
         let card = group(&device.display_name());
-        let mut description = Vec::new();
+        let mut description = vec![if device.tb_attached {
+            "Thunderbolt eGPU".to_owned()
+        } else {
+            "Internal display controller".to_owned()
+        }];
         if !device.vendor.trim().is_empty() {
             description.push(device.vendor.trim().to_owned());
         }
         description.push(device.pci_bdf.clone());
         card.set_description(Some(&escape_markup(&description.join(" · "))));
-
-        let status_row = action_row("Connection");
-        if device.tb_attached {
-            status_row.set_subtitle(&format!(
-                "Thunderbolt-attached behind root port {}{}",
-                device.tb_root_port.as_deref().unwrap_or("unknown"),
-                device
-                    .tb_domain
-                    .as_deref()
-                    .map(|domain| format!(" ({domain})"))
-                    .unwrap_or_default()
-            ));
-            let badge = gtk::Label::new(Some("Thunderbolt"));
-            badge.add_css_class("caption");
-            badge.add_css_class("success");
-            status_row.add_suffix(&badge);
-        } else {
-            status_row.set_subtitle(
-                "Internal or non-Thunderbolt display controller — shown because Show internal devices is enabled.",
-            );
-            let badge = gtk::Label::new(Some("Internal"));
-            badge.add_css_class("caption");
-            badge.add_css_class("dim-label");
-            status_row.add_suffix(&badge);
-        }
-        card.add(&status_row);
-
-        let functions_row = action_row("PCI functions");
-        functions_row.set_subtitle(
-            &device
-                .functions
-                .iter()
-                .map(|function| {
-                    format!(
-                        "{} {} ({})",
-                        function.bdf,
-                        function.kind,
-                        if function.driver.is_empty() {
-                            "unbound"
-                        } else {
-                            &function.driver
-                        }
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" · "),
+        let badge = status_badge(
+            if device.tb_attached {
+                "Thunderbolt"
+            } else {
+                "Internal"
+            },
+            if device.tb_attached {
+                "success"
+            } else {
+                "dim-label"
+            },
         );
-        card.add(&functions_row);
+        card.set_header_suffix(Some(&badge));
 
         if let Some(current_level) = &device.performance_level {
             let combo = adw::ComboRow::new();
             combo.set_use_markup(false);
             combo.set_title("Performance level");
-            combo.set_subtitle(
-                "power_dpm_force_performance_level · Auto restores the driver default",
-            );
+            combo.set_subtitle("AMD DPM preset · Auto restores the driver default");
             let labels: Vec<&str> = GPU_PERFORMANCE_LEVELS
                 .iter()
                 .map(|(_, label)| *label)
@@ -1711,7 +1846,7 @@ fn rebuild_pcie_displays(
 
         let displays_row = action_row("Display outputs");
         if device.connectors.is_empty() {
-            displays_row.set_subtitle("No DRM display connectors reported");
+            displays_row.set_subtitle("No display connectors reported");
         } else {
             displays_row.set_subtitle(
                 &device
@@ -1733,30 +1868,13 @@ fn rebuild_pcie_displays(
             );
         }
         if device.has_connected_display() {
-            let badge = gtk::Label::new(Some("Display attached"));
-            badge.add_css_class("caption");
-            badge.add_css_class("warning");
+            let badge = status_badge("Display attached", "warning");
             displays_row.add_suffix(&badge);
         } else if !device.connectors.is_empty() {
-            let badge = gtk::Label::new(Some("Outputs idle"));
-            badge.add_css_class("caption");
-            badge.add_css_class("dim-label");
+            let badge = status_badge("Outputs idle", "dim-label");
             displays_row.add_suffix(&badge);
         }
         card.add(&displays_row);
-
-        if !device.cards.is_empty() || !device.render_nodes.is_empty() {
-            let drm_row = action_row("DRM devices");
-            let mut parts = Vec::new();
-            if !device.cards.is_empty() {
-                parts.push(device.cards.join(", "));
-            }
-            if !device.render_nodes.is_empty() {
-                parts.push(device.render_nodes.join(", "));
-            }
-            drm_row.set_subtitle(&parts.join(" · "));
-            card.add(&drm_row);
-        }
 
         let actions = action_row("Safe disconnect");
         if device.tb_attached {
@@ -1770,7 +1888,7 @@ fn rebuild_pcie_displays(
                 button.set_sensitive(false);
             } else {
                 actions.set_subtitle(
-                    "Checks display outputs and open render nodes, then removes the GPU and its audio function from the PCI bus. Safe to unplug afterwards.",
+                    "Checks display outputs and GPU users, then removes the GPU from the PCI bus.",
                 );
                 button.set_sensitive(!busy);
                 let bdf = device.pci_bdf.clone();
@@ -1781,11 +1899,66 @@ fn rebuild_pcie_displays(
             }
             actions.add_suffix(&button);
         } else {
-            actions.set_subtitle(
-                "Internal display controller — safe disconnect is only available for Thunderbolt GPUs.",
-            );
+            actions.set_subtitle("Only available for Thunderbolt GPUs.");
         }
         card.add(&actions);
+
+        let details = card_details_expander(
+            "Technical details",
+            "PCI functions, DRM devices, and connection path",
+        );
+        let connection_row = action_row("Connection");
+        let connection_text = if device.tb_attached {
+            format!(
+                "Behind Thunderbolt root port {}{}",
+                device.tb_root_port.as_deref().unwrap_or("unknown"),
+                device
+                    .tb_domain
+                    .as_deref()
+                    .map(|domain| format!(" ({domain})"))
+                    .unwrap_or_default()
+            )
+        } else {
+            "Internal or non-Thunderbolt display controller".to_owned()
+        };
+        connection_row.set_subtitle(&connection_text);
+        details.add_row(&connection_row);
+
+        let functions_row = action_row("PCI functions");
+        functions_row.set_subtitle(
+            &device
+                .functions
+                .iter()
+                .map(|function| {
+                    format!(
+                        "{} {} ({})",
+                        function.bdf,
+                        function.kind,
+                        if function.driver.is_empty() {
+                            "unbound"
+                        } else {
+                            &function.driver
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
+        details.add_row(&functions_row);
+
+        if !device.cards.is_empty() || !device.render_nodes.is_empty() {
+            let drm_row = action_row("DRM devices");
+            let mut parts = Vec::new();
+            if !device.cards.is_empty() {
+                parts.push(device.cards.join(", "));
+            }
+            if !device.render_nodes.is_empty() {
+                parts.push(device.render_nodes.join(", "));
+            }
+            drm_row.set_subtitle(&parts.join(" · "));
+            details.add_row(&drm_row);
+        }
+        card.add(&details);
 
         container.append(&card);
     }
@@ -1804,6 +1977,7 @@ fn rebuild_tb_devices(
         return;
     }
 
+    container.append(&section_heading("Thunderbolt peripherals", devices.len()));
     for device in devices {
         let display = tb_display_name(device);
         let card = group(&display);
@@ -1817,14 +1991,9 @@ fn rebuild_tb_devices(
         if !device.kind.is_empty() {
             identity.push(device.kind.clone());
         }
-        if !device.uuid.is_empty() {
-            identity.push(format!("UUID {}", device.uuid));
-        }
         if !identity.is_empty() {
             card.set_description(Some(&escape_markup(&identity.join(" · "))));
         }
-
-        let status_row = action_row("Status");
         let (badge_text, badge_class) = if device.connected {
             match device.authorized {
                 Some(false) => ("Not authorized", "warning"),
@@ -1833,11 +2002,10 @@ fn rebuild_tb_devices(
         } else {
             ("Stored · disconnected", "dim-label")
         };
-        let badge = gtk::Label::new(Some(badge_text));
-        badge.add_css_class("caption");
-        badge.add_css_class(badge_class);
-        status_row.add_suffix(&badge);
+        let badge = status_badge(badge_text, badge_class);
+        card.set_header_suffix(Some(&badge));
 
+        let status_row = action_row("Status");
         let status_subtitle = if device.connected {
             let mut parts = Vec::new();
             if !device.domain.is_empty() {
@@ -1862,18 +2030,6 @@ fn rebuild_tb_devices(
         status_row.set_subtitle(&status_subtitle);
         card.add(&status_row);
 
-        let identity_row = action_row("Device");
-        identity_row.set_subtitle(&format!(
-            "uuid {} · sysfs {}",
-            if device.uuid.is_empty() {
-                "unknown"
-            } else {
-                &device.uuid
-            },
-            device.sysfs_name.as_deref().unwrap_or("—")
-        ));
-        card.add(&identity_row);
-
         if let Some(sysfs_name) = &device.sysfs_name {
             let actions = action_row("Actions");
             if device.connected && device.authorized == Some(false) {
@@ -1887,9 +2043,9 @@ fn rebuild_tb_devices(
                 actions.add_suffix(&button);
             } else {
                 actions.set_subtitle(if device.deauthorization_supported {
-                    "Deauthorizing tears down the PCIe tunnel (like PCIe hot-remove); storage is safely ejected first."
+                    "Tears down the PCIe tunnel after safely ejecting storage."
                 } else {
-                    "Deauthorization is not supported by this Thunderbolt host controller. Use Safely disconnect GPU for GPUs or Safely eject for NVMe drives."
+                    "Not supported by this host controller; use the device-specific eject or disconnect actions."
                 });
                 let button = gtk::Button::with_label("Deauthorize");
                 button.add_css_class("destructive-action");
@@ -1925,6 +2081,20 @@ fn rebuild_tb_devices(
             actions.add_suffix(&button);
             card.add(&actions);
         }
+
+        let details = card_details_expander("Technical details", "UUID and sysfs device name");
+        let identity_row = action_row("Identity");
+        identity_row.set_subtitle(&format!(
+            "UUID {} · sysfs {}",
+            if device.uuid.is_empty() {
+                "unknown"
+            } else {
+                &device.uuid
+            },
+            device.sysfs_name.as_deref().unwrap_or("—")
+        ));
+        details.add_row(&identity_row);
+        card.add(&details);
 
         container.append(&card);
     }
@@ -2032,6 +2202,31 @@ fn format_size(bytes: u64) -> String {
     } else {
         format!("{value:.1} {}", UNITS[index])
     }
+}
+
+fn section_heading(title: &str, count: usize) -> gtk::Label {
+    let label = gtk::Label::new(Some(&format!("{title} · {count}")));
+    label.set_xalign(0.0);
+    label.add_css_class("heading");
+    label.set_margin_start(6);
+    label.set_margin_end(6);
+    label.set_margin_top(6);
+    label
+}
+
+fn status_badge(text: &str, class: &str) -> gtk::Label {
+    let badge = gtk::Label::new(Some(text));
+    badge.add_css_class("caption");
+    badge.add_css_class(class);
+    badge
+}
+
+fn card_details_expander(title: &str, subtitle: &str) -> adw::ExpanderRow {
+    let details = adw::ExpanderRow::new();
+    details.set_use_markup(false);
+    details.set_title(title);
+    details.set_subtitle(subtitle);
+    details
 }
 
 fn group(title: &str) -> adw::PreferencesGroup {

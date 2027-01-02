@@ -295,6 +295,7 @@ impl ksni::Tray for ThunderTray {
         menu.extend([
             StandardItem {
                 label: "Show Thunderman".to_owned(),
+                icon_name: "window-new-symbolic".to_owned(),
                 activate: Box::new(|tray: &mut Self| tray.request_show()),
                 ..Default::default()
             }
