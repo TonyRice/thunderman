@@ -215,6 +215,9 @@ cargo test
 
 ```bash
 install -Dm755 target/release/thunderman ~/.local/bin/thunderman
+install -Dm644 dist/icons/com.local.thunderman.svg \
+  ~/.local/share/icons/hicolor/scalable/apps/com.local.thunderman.svg
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
 mkdir -p ~/.local/share/applications
 sed "s|^Exec=.*|Exec=$HOME/.local/bin/thunderman|" \
   dist/thunderman.desktop > ~/.local/share/applications/thunderman.desktop
@@ -228,6 +231,9 @@ enable the systemd user login service automatically.
 
 ```bash
 sudo install -Dm755 target/release/thunderman /usr/local/bin/thunderman
+sudo install -Dm644 dist/icons/com.local.thunderman.svg \
+  /usr/share/icons/hicolor/scalable/apps/com.local.thunderman.svg
+sudo gtk-update-icon-cache -f -t /usr/share/icons/hicolor
 install -Dm644 dist/thunderman.desktop ~/.local/share/applications/thunderman.desktop
 update-desktop-database ~/.local/share/applications 2>/dev/null || true
 ```
@@ -273,6 +279,7 @@ User files:
 - Login startup unit: `~/.config/systemd/user/thunderman.service`
 - XDG fallback: `~/.config/autostart/thunderman.desktop`
 - Launcher: `~/.local/share/applications/thunderman.desktop`
+- Icon: `~/.local/share/icons/hicolor/scalable/apps/com.local.thunderman.svg`
 
 ## Security model
 
@@ -340,6 +347,7 @@ src/startup.rs     systemd user unit / XDG autostart management
 src/inhibit.rs     Conditional logind lid-switch inhibitor for eGPUs
 src/sleep_hook.rs  Pre-suspend eGPU disconnect hook paths and state detection
 src/exec.rs        Command execution, timeouts, and logging
+dist/icons/        Application icon and desktop launcher assets
 ```
 
 ## License

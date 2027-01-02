@@ -506,6 +506,7 @@ impl SimpleComponent for AppModel {
     type Root = adw::ApplicationWindow;
 
     fn init_root() -> Self::Root {
+        gtk::Window::set_default_icon_name("com.local.thunderman");
         adw::ApplicationWindow::builder()
             .title("Thunderman")
             .default_width(900)

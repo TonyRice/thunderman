@@ -92,7 +92,7 @@ Type=Application\n\
 Name=Thunderman\n\
 Comment=Manage Thunderbolt devices and safely eject external NVMe drives\n\
 Exec={} --hidden\n\
-Icon=drive-harddisk\n\
+Icon=com.local.thunderman\n\
 Terminal=false\n\
 Categories=Utility;\n\
 Keywords=thunderbolt;usb4;nvme;eject;unmount;storage;pcie;\n\
@@ -266,6 +266,7 @@ mod tests {
     fn xdg_fallback_entry_starts_hidden_via_autostart() {
         let entry = xdg_autostart_entry("/usr/local/bin/thunderman");
         assert!(entry.contains("Exec=/usr/local/bin/thunderman --hidden\n"));
+        assert!(entry.contains("Icon=com.local.thunderman\n"));
         assert!(entry.contains("X-GNOME-Autostart-enabled=true\n"));
         assert!(entry.contains("X-GNOME-Autostart-Delay=2\n"));
     }
